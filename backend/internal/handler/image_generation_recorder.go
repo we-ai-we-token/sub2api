@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"time"
 
@@ -17,12 +18,12 @@ import (
 // 请求结束时（defer）由 finishImageGenerationRecord 统一落库，成功与失败都记一行。
 // 分段耗时不在这里采集：全部复用请求 context 上已有的 ops latency 埋点。
 type imageGenerationRecordState struct {
-	// startedAt：计时起点。优先取网关链上读请求体之前的时刻（middleware.WithGatewayIngressStart），
-	// 没有时（或异步生图任务重入时）退回 handler 入口。
+	// startedAt：计时起点 = handler 入口往前挪「读请求体」所花的时间（见 preHandlerMs）；
+	// 量不到那段时间时就是 handler 入口。
 	startedAt time.Time
-	// preHandlerMs：计时起点到 handler 入口的耗时。上游 v0.2.24 起请求体由
-	// RejectConflictingRequestFields 在 handler 之前读完，这段就是客户端上传耗时；
-	// 并入 auth_ms，保持「auth_ms 巨大 = 客户上传慢」的既有口径。
+	// preHandlerMs：读请求体所花的时间。上游 v0.2.24 起请求体由 RejectConflictingRequestFields
+	// 在 handler 之前读完（合并前由 handler 自己读、在计时区间内）；把它加回 auth_ms / total_ms，
+	// 保持「auth_ms 巨大 = 客户上传慢」的既有口径。见 middleware/gateway_ingress_start_fork.go。
 	preHandlerMs int64
 	platform     string
 	endpoint     string
@@ -49,17 +50,33 @@ type imageGenerationRecordState struct {
 	upstreamRequestID string
 }
 
+// imageRecordBodyWasPreReadByCompositeRoute：composite 分组经过合成路由中间件
+// （compositeTargetPlatformMiddleware，挂在 /v1 与根路径别名的链上）时，合并前请求体由它在 handler
+// 之前读完，auth_ms / total_ms 不含上传。Gemini 原生链（/v1beta、/antigravity）上没有读请求体的
+// 合成路由中间件，不属于这种情况。
+func imageRecordBodyWasPreReadByCompositeRoute(c *gin.Context, apiKey *service.APIKey) bool {
+	if apiKey == nil || apiKey.Group == nil || apiKey.Group.Platform != service.PlatformComposite {
+		return false
+	}
+	if c == nil || c.Request == nil || c.Request.URL == nil || c.Request.Method == http.MethodGet {
+		return false
+	}
+	path := c.Request.URL.Path
+	return !strings.HasPrefix(path, "/v1beta/") && !strings.HasPrefix(path, "/antigravity/")
+}
+
 func newImageGenerationRecordState(c *gin.Context, apiKey *service.APIKey, platform, model string, stream bool, startedAt time.Time) *imageGenerationRecordState {
 	endpoint := "generations"
 	if c != nil && c.Request != nil && c.Request.URL != nil && strings.Contains(c.Request.URL.Path, "/edits") {
 		endpoint = "edits"
 	}
 	var preHandlerMs int64
-	// 异步生图任务用 c.Copy() 重入同步 handler，Keys（含入口时刻）会被一并拷贝过来；异步行只计
-	// 后台执行这一段，不把提交请求的上传 / 审核 / 建任务耗时并进来（与合并前一致）。
-	if ingress, ok := middleware2.GatewayIngressStart(c); ok && ingress.Before(startedAt) && !service.ImagesAsyncManaged(c) {
-		preHandlerMs = startedAt.Sub(ingress).Milliseconds()
-		startedAt = ingress
+	// 把「读请求体」这段时间加回来（合并前它发生在 handler 里、本来就在计时区间内）。两类请求不加：
+	//   - 异步生图任务用 c.Copy() 重入同步 handler，Keys 会被一并拷贝过来；异步行只计后台执行这一段。
+	//   - composite 分组走合成路由中间件的链：合并前请求体由那个中间件在 handler 之前读完，不在区间内。
+	if readDuration, ok := middleware2.GatewayBodyReadDuration(c); ok && !service.ImagesAsyncManaged(c) && !imageRecordBodyWasPreReadByCompositeRoute(c, apiKey) {
+		preHandlerMs = readDuration.Milliseconds()
+		startedAt = startedAt.Add(-readDuration)
 	}
 	return &imageGenerationRecordState{
 		startedAt:    startedAt,

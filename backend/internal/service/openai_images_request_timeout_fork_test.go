@@ -199,10 +199,82 @@ func TestOpenAIImagesRequestTimeoutFork_GeminiPassthroughKeepsVerbatim408(t *tes
 	require.False(t, rec2.Body.Len() > 0, "a failover must leave the response unwritten")
 }
 
-// API Key 出口属于上游：它对 408 仍然返回 failover（上游用例钉住），由 handler 侧的
-// RestoreOpenAIImagesRequestTimeoutUserError 还原。还原后的客户端响应必须与真正的合并前函数
-// handleOpenAIImagesErrorResponse 对同一个上游响应写出的内容逐字节相同。
-func TestRestoreOpenAIImagesRequestTimeoutUserError_MatchesPreMergeHandler(t *testing.T) {
+// API Key 出口属于上游代码，那一行的判定看 ctx 上的标记：
+//   - 没有标记（上游用例就是这样直接调 ForwardImages）：上游语义，纯 408 返回未写响应的 failover；
+//   - 有标记（Images handler 的调用）：纯 408 不进 failover 分支，落回合并前的
+//     handleOpenAIImagesErrorResponse，返回已写出的用户侧错误。
+func TestOpenAIImagesRequestTimeoutFork_APIKeyExitFollowsContextMarker(t *testing.T) {
+	reqBody := []byte(`{"model":"gpt-image-1","prompt":"draw"}`)
+	run := func(ctx context.Context) (error, *httptest.ResponseRecorder, *httpUpstreamRecorder, *gin.Context) {
+		c, rec := newOpenAIImagesTestContext(t, reqBody)
+		upstream := &httpUpstreamRecorder{resp: imagesRequestTimeoutForkResponse(imagesRequestTimeoutForkBody)}
+		svc := newOpenAIImagesTestService(upstream)
+		parsed, err := svc.ParseOpenAIImagesRequest(c, reqBody)
+		require.NoError(t, err)
+		_, err = svc.ForwardImages(ctx, c, newOpenAIImagesAPIKeyAccount(), reqBody, parsed, "")
+		return err, rec, upstream, c
+	}
+
+	err, _, upstream, c := run(context.Background())
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr, "without the marker the upstream-owned exit keeps upstream's contract")
+	require.False(t, c.Writer.Written())
+	require.Len(t, upstream.requests, 1)
+
+	err, rec, upstream, _ := run(WithOpenAIImagesPlainRequestTimeoutAsUserError(context.Background()))
+	var upErr *OpenAIImagesUpstreamError
+	require.ErrorAs(t, err, &upErr)
+	require.NotErrorAs(t, err, &failoverErr)
+	require.Equal(t, http.StatusRequestTimeout, upErr.StatusCode)
+	require.Equal(t, "req-408", upErr.UpstreamRequestID)
+	require.Len(t, upstream.requests, 1)
+	require.Equal(t, http.StatusRequestTimeout, rec.Code)
+	require.Equal(t, "Model is overloaded, please retry later", gjson.Get(rec.Body.String(), "error.message").String())
+
+	// 标记只影响纯 408：5xx 照旧换号，按 body 判定的 408 照旧换号。
+	for _, tc := range []struct {
+		status int
+		body   string
+	}{
+		{http.StatusBadGateway, `{"error":{"message":"upstream down","type":"upstream_error"}}`},
+		{http.StatusRequestTimeout, imagesRequestTimeoutForkAccessStateBody},
+		{http.StatusRequestTimeout, `{"error":{"code":"server_is_overloaded","message":"Our servers are currently overloaded. Please try again later."}}`},
+	} {
+		c, _ := newOpenAIImagesTestContext(t, reqBody)
+		svc := newOpenAIImagesTestService(&httpUpstreamRecorder{resp: &http.Response{
+			StatusCode: tc.status,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(tc.body)),
+		}})
+		parsed, err := svc.ParseOpenAIImagesRequest(c, reqBody)
+		require.NoError(t, err)
+		_, err = svc.ForwardImages(WithOpenAIImagesPlainRequestTimeoutAsUserError(context.Background()), c, newOpenAIImagesAPIKeyAccount(), reqBody, parsed, "")
+		require.ErrorAs(t, err, &failoverErr, "status=%d body=%s", tc.status, tc.body)
+		require.False(t, c.Writer.Written())
+	}
+}
+
+func imagesRequestTimeoutForkOpsEvents(c *gin.Context) []OpsUpstreamErrorEvent {
+	v, ok := c.Get(OpsUpstreamErrorsKey)
+	if !ok {
+		return nil
+	}
+	// 「没有事件」既可能是键不存在，也可能是空切片（见 ops_upstream_context.go 的重置），
+	// 读它的地方都只看 len，这里同样不区分。
+	var out []OpsUpstreamErrorEvent
+	for _, ev := range v.([]*OpsUpstreamErrorEvent) {
+		copied := *ev
+		copied.AtUnixMs = 0
+		out = append(out, copied)
+	}
+	return out
+}
+
+// 带标记时，API Key 出口对纯 408 的全部可观察结果——写给客户端的响应、返回的错误（类型与
+// 每个字段）、ops 上游错误事件——都必须与「直接把这个 408 交给合并前的原函数
+// handleOpenAIImagesErrorResponse」相同。挂真实的 RateLimitService，账号侧策略（自定义错误码、
+// 临时不可调度规则、池模式）由原函数自己裁决；二开没有自己的一套判断。
+func TestOpenAIImagesRequestTimeoutFork_APIKeyExitEqualsPreMergeHandler(t *testing.T) {
 	passthroughRule := func() *ErrorPassthroughService {
 		respCode := http.StatusTeapot
 		customMessage := "custom overloaded message"
@@ -214,329 +286,50 @@ func TestRestoreOpenAIImagesRequestTimeoutUserError_MatchesPreMergeHandler(t *te
 		}})
 		return ruleSvc
 	}
-	for _, tc := range []struct {
-		name       string
-		mutate     func(*Account)
-		rule       *ErrorPassthroughService
-		wantStatus int
-		wantMsg    string
-	}{
-		{"plain_account", nil, nil, http.StatusRequestTimeout, "Model is overloaded, please retry later"},
-		{"pool_mode_account", func(a *Account) { a.Credentials["pool_mode"] = true }, nil, http.StatusRequestTimeout, "Model is overloaded, please retry later"},
-		// 开了自定义错误码但没列 408：合并前就是不带上游细节的 500。
-		{"custom_error_codes_without_408", func(a *Account) {
-			a.Credentials["custom_error_codes_enabled"] = true
-			a.Credentials["custom_error_codes"] = []any{float64(http.StatusTooManyRequests)}
-		}, nil, http.StatusInternalServerError, "Upstream gateway error"},
-		// 自定义错误码未列 408 时，临时不可调度规则被同一道闸挡住，仍是屏蔽后的 500。
-		{"custom_error_codes_without_408_plus_temp_rule", func(a *Account) {
-			a.Credentials["custom_error_codes_enabled"] = true
-			a.Credentials["custom_error_codes"] = []any{float64(http.StatusTooManyRequests)}
-			a.Credentials["temp_unschedulable_enabled"] = true
-			a.Credentials["temp_unschedulable_rules"] = []any{map[string]any{
-				"error_code": float64(http.StatusRequestTimeout), "keywords": []any{"overloaded"}, "duration_minutes": float64(1),
-			}}
-		}, nil, http.StatusInternalServerError, "Upstream gateway error"},
-		// 把 408 配进池模式同号重试在合并前对生图不生效（纯 408 不进 failover 分支），照样还原。
-		{"pool_mode_retry_lists_408", func(a *Account) {
-			a.Credentials["pool_mode"] = true
-			a.Credentials["pool_mode_retry_status_codes"] = []any{float64(http.StatusRequestTimeout)}
-		}, nil, http.StatusRequestTimeout, "Model is overloaded, please retry later"},
-		// 管理员配置的错误透传规则优先于一切。
-		{"passthrough_rule_wins", nil, passthroughRule(), http.StatusTeapot, "custom overloaded message"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			account := newOpenAIImagesAPIKeyAccount()
-			if tc.mutate != nil {
-				tc.mutate(account)
+	tempRule := map[string]any{
+		"temp_unschedulable_enabled": true,
+		"temp_unschedulable_rules": []any{map[string]any{
+			"error_code": float64(http.StatusRequestTimeout), "keywords": []any{"overloaded"}, "duration_minutes": float64(1),
+		}},
+	}
+	merge := func(maps ...map[string]any) map[string]any {
+		out := map[string]any{}
+		for _, m := range maps {
+			for k, v := range m {
+				out[k] = v
 			}
-			reqBody := []byte(`{"model":"gpt-image-1","prompt":"draw"}`)
-
-			// 合并前的真实行为：直接把这个 408 交给 handleOpenAIImagesErrorResponse。
-			wantCtx, wantRec := newOpenAIImagesTestContext(t, reqBody)
-			if tc.rule != nil {
-				BindErrorPassthroughService(wantCtx, tc.rule)
-			}
-			preMergeSvc := newOpenAIImagesTestService(&httpUpstreamRecorder{})
-			_, wantErr := preMergeSvc.handleOpenAIImagesErrorResponse(context.Background(), imagesRequestTimeoutForkResponse(imagesRequestTimeoutForkBody), wantCtx, account)
-			var wantTyped *OpenAIImagesUpstreamError
-			require.ErrorAs(t, wantErr, &wantTyped)
-			require.Equal(t, tc.wantStatus, wantRec.Code, wantRec.Body.String())
-			require.Equal(t, tc.wantMsg, gjson.Get(wantRec.Body.String(), "error.message").String())
-
-			// 现在的行为：上游出口返回 failover，再由二开还原。
-			c, rec := newOpenAIImagesTestContext(t, reqBody)
-			if tc.rule != nil {
-				BindErrorPassthroughService(c, tc.rule)
-			}
-			upstream := &httpUpstreamRecorder{resp: imagesRequestTimeoutForkResponse(imagesRequestTimeoutForkBody)}
-			svc := newOpenAIImagesTestService(upstream)
-			parsed, err := svc.ParseOpenAIImagesRequest(c, reqBody)
-			require.NoError(t, err)
-			_, forwardErr := svc.ForwardImages(context.Background(), c, account, reqBody, parsed, "")
-			var failoverErr *UpstreamFailoverError
-			require.ErrorAs(t, forwardErr, &failoverErr, "the upstream-owned API-key exit keeps upstream's contract")
-			require.False(t, c.Writer.Written())
-
-			restored := svc.RestoreOpenAIImagesRequestTimeoutUserError(c, account, forwardErr)
-			var gotTyped *OpenAIImagesUpstreamError
-			require.ErrorAs(t, restored, &gotTyped)
-			require.Equal(t, *wantTyped, *gotTyped, "the handler must get the same typed error the pre-merge function returned, field for field")
-			require.Len(t, upstream.requests, 1)
-			require.Equal(t, wantRec.Code, rec.Code)
-			require.Equal(t, wantRec.Body.String(), rec.Body.String(), "client response must be byte-identical to the pre-merge handler")
-		})
-	}
-}
-
-// 生产上约千分之二的生图 408 带 error.type=server_error（adobe 中转的 "Upstream temporarily
-// unavailable" / "temporary image reference failure" / "Image generation timed out"）。它们同样
-// 还原：写出的响应、返回给 handler 的类型化错误都与合并前函数相同。handler 会把这种类型判成
-// 「可重试」，于是像合并前一样在 408 JSON 后面追加一帧 event: error——那是 handler 层的既有
-// 行为，这里不改变它的输入（handler 级用例钉住最终响应体）。
-func TestRestoreOpenAIImagesRequestTimeoutUserError_ServerErrorTyped408IsRestored(t *testing.T) {
-	for _, upstreamBody := range []string{
-		`{"error":{"message":"Upstream temporarily unavailable, please retry","type":"server_error"}}`,
-		`{"error":{"message":"temporary image reference failure: fetch image https://static.example.test/a.png: context deadline exceeded","type":"server_error"}}`,
-		`{"error":{"message":"Image generation timed out","type":"server_error"}}`,
-		`{"error":{"message":"boom","code":"server_error"}}`,
-		`{"error":{"message":"An error occurred while processing your request."}}`,
-	} {
-		t.Run(upstreamBody, func(t *testing.T) {
-			account := newOpenAIImagesAPIKeyAccount()
-			account.Credentials["pool_mode"] = true
-			reqBody := []byte(`{"model":"gpt-image-1","prompt":"draw"}`)
-
-			wantCtx, wantRec := newOpenAIImagesTestContext(t, reqBody)
-			_, wantErr := newOpenAIImagesTestService(&httpUpstreamRecorder{}).handleOpenAIImagesErrorResponse(context.Background(), imagesRequestTimeoutForkResponse(upstreamBody), wantCtx, account)
-			var wantTyped *OpenAIImagesUpstreamError
-			require.ErrorAs(t, wantErr, &wantTyped)
-			require.True(t, IsRetryableOpenAIImagesUpstreamError(wantTyped), "premise: the handler treats this typed error as retryable, before and after the merge")
-
-			c, rec := newOpenAIImagesTestContext(t, reqBody)
-			upstream := &httpUpstreamRecorder{resp: imagesRequestTimeoutForkResponse(upstreamBody)}
-			svc := newOpenAIImagesTestService(upstream)
-			parsed, err := svc.ParseOpenAIImagesRequest(c, reqBody)
-			require.NoError(t, err)
-			_, forwardErr := svc.ForwardImages(context.Background(), c, account, reqBody, parsed, "")
-			restored := svc.RestoreOpenAIImagesRequestTimeoutUserError(c, account, forwardErr)
-
-			gotTyped, ok := restored.(*OpenAIImagesUpstreamError)
-			require.True(t, ok, "the handler must receive exactly the type the pre-merge function returned, unwrapped")
-			require.Equal(t, *wantTyped, *gotTyped)
-			require.Len(t, upstream.requests, 1)
-			require.Equal(t, wantRec.Code, rec.Code)
-			require.Equal(t, wantRec.Body.String(), rec.Body.String())
-		})
-	}
-}
-
-// 不接管的情形：原样返回上游的 failover，由 handler 按上游语义换号。
-func TestRestoreOpenAIImagesRequestTimeoutUserError_LeavesNonPlainCasesAlone(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	svc := newOpenAIImagesTestService(&httpUpstreamRecorder{})
-	overloaded := []byte(imagesRequestTimeoutForkBody)
-	plain := func() *UpstreamFailoverError {
-		return &UpstreamFailoverError{StatusCode: http.StatusRequestTimeout, ResponseBody: overloaded}
-	}
-	apiKey := func(mutate func(*Account)) *Account {
-		a := newOpenAIImagesAPIKeyAccount()
-		if mutate != nil {
-			mutate(a)
-		}
-		return a
-	}
-
-	for _, tc := range []struct {
-		name    string
-		account *Account
-		err     error
-	}{
-		{"not_a_failover", apiKey(nil), io.ErrUnexpectedEOF},
-		{"oauth_account", directImagesTestAccount(), plain()},
-		{"other_status", apiKey(nil), &UpstreamFailoverError{StatusCode: http.StatusBadGateway, ResponseBody: overloaded}},
-		{"credential_failure", apiKey(nil), &UpstreamFailoverError{StatusCode: http.StatusRequestTimeout, ResponseBody: overloaded, Stage: GatewayFailureStageAccountAuth}},
-		{"typed_reason", apiKey(nil), &UpstreamFailoverError{StatusCode: http.StatusRequestTimeout, ResponseBody: overloaded, Reason: openAIRequestBodyTooLargeReason}},
-		{"request_scoped_transient", apiKey(nil), &UpstreamFailoverError{StatusCode: http.StatusRequestTimeout, ResponseBody: overloaded, RequestScopedTransient: true}},
-		{"access_state_body", apiKey(nil), &UpstreamFailoverError{StatusCode: http.StatusRequestTimeout, ResponseBody: []byte(imagesRequestTimeoutForkAccessStateBody)}},
-		// v0.2.24 之前就按 body 判定换号的 408。
-		{"server_overloaded_body", apiKey(nil), &UpstreamFailoverError{StatusCode: http.StatusRequestTimeout, ResponseBody: []byte(`{"error":{"code":"server_is_overloaded","message":"Our servers are currently overloaded."}}`)}},
-		// 账号对 408 配了显式策略（合并前会停调账号并换号）。
-		{"custom_error_codes_list_408", apiKey(func(a *Account) {
-			a.Credentials["custom_error_codes_enabled"] = true
-			a.Credentials["custom_error_codes"] = []any{float64(http.StatusRequestTimeout)}
-		}), plain()},
-		{"temp_unschedulable_rule_matches", apiKey(func(a *Account) {
-			a.Credentials["temp_unschedulable_enabled"] = true
-			a.Credentials["temp_unschedulable_rules"] = []any{map[string]any{
-				"error_code": float64(http.StatusRequestTimeout), "keywords": []any{"overloaded"}, "duration_minutes": float64(1),
-			}}
-		}), plain()},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c, rec := newOpenAIImagesTestContext(t, []byte(`{}`))
-			require.Same(t, tc.err, svc.RestoreOpenAIImagesRequestTimeoutUserError(c, tc.account, tc.err))
-			require.False(t, c.Writer.Written(), "nothing may be written when the failover is left alone: %s", rec.Body.String())
-		})
-	}
-
-	c, _ := newOpenAIImagesTestContext(t, []byte(`{}`))
-	require.NoError(t, svc.RestoreOpenAIImagesRequestTimeoutUserError(c, apiKey(nil), nil))
-}
-
-// ops 上游错误事件要和合并前函数留下的一模一样：拿真正的合并前函数当裁判，逐字段比对
-// （时间戳除外）。上游 failover 出口追加的事件 Kind 是 failover、带 UpstreamURL、不带 Detail，
-// 还原后必须是合并前的 http_error + Detail、不带 UpstreamURL；透传规则命中时合并前不追加事件。
-func TestRestoreOpenAIImagesRequestTimeoutUserError_OpsEventsMatchPreMergeHandler(t *testing.T) {
-	respCode := http.StatusTeapot
-	customMessage := "custom overloaded message"
-	rule := &ErrorPassthroughService{}
-	rule.setLocalCache([]*model.ErrorPassthroughRule{{
-		ID: 1, Name: "408-rule", Enabled: true, Priority: 1,
-		ErrorCodes: []int{http.StatusRequestTimeout}, Keywords: []string{"overloaded"}, MatchMode: model.MatchModeAll,
-		PassthroughCode: false, ResponseCode: &respCode, PassthroughBody: false, CustomMessage: &customMessage,
-	}})
-	events := func(c *gin.Context) []OpsUpstreamErrorEvent {
-		v, ok := c.Get(OpsUpstreamErrorsKey)
-		if !ok {
-			return nil
-		}
-		// 「没有事件」在上游代码里既可能是键不存在，也可能是空切片（见 ops_upstream_context.go 的
-		// 重置），读它的地方都只看 len，这里同样不区分。
-		var out []OpsUpstreamErrorEvent
-		for _, ev := range v.([]*OpsUpstreamErrorEvent) {
-			copied := *ev
-			copied.AtUnixMs = 0
-			out = append(out, copied)
 		}
 		return out
 	}
-	for _, tc := range []struct {
-		name    string
-		logBody bool
-		mutate  func(*Account)
-		rule    *ErrorPassthroughService
-	}{
-		{"plain_account_with_body_logging", true, nil, nil},
-		{"plain_account_without_body_logging", false, nil, nil},
-		{"custom_error_codes_without_408", true, func(a *Account) {
-			a.Credentials["custom_error_codes_enabled"] = true
-			a.Credentials["custom_error_codes"] = []any{float64(http.StatusTooManyRequests)}
-		}, nil},
-		{"passthrough_rule", true, nil, rule},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			newAccount := func() *Account {
-				a := newOpenAIImagesAPIKeyAccount()
-				a.Credentials["pool_mode"] = true
-				if tc.mutate != nil {
-					tc.mutate(a)
-				}
-				return a
-			}
-			reqBody := []byte(`{"model":"gpt-image-1","prompt":"draw"}`)
+	customWithout408 := map[string]any{"custom_error_codes_enabled": true, "custom_error_codes": []any{float64(http.StatusTooManyRequests)}}
+	customWith408 := map[string]any{"custom_error_codes_enabled": true, "custom_error_codes": []any{float64(http.StatusRequestTimeout)}}
+	poolMode := map[string]any{"pool_mode": true}
 
-			wantCtx, _ := newOpenAIImagesTestContext(t, reqBody)
-			if tc.rule != nil {
-				BindErrorPassthroughService(wantCtx, tc.rule)
-			}
-			preMergeSvc := newOpenAIImagesTestService(&httpUpstreamRecorder{})
-			preMergeSvc.cfg.Gateway.LogUpstreamErrorBody = tc.logBody
-			_, _ = preMergeSvc.handleOpenAIImagesErrorResponse(context.Background(), imagesRequestTimeoutForkResponse(imagesRequestTimeoutForkBody), wantCtx, newAccount())
-
-			c, _ := newOpenAIImagesTestContext(t, reqBody)
-			if tc.rule != nil {
-				BindErrorPassthroughService(c, tc.rule)
-			}
-			svc := newOpenAIImagesTestService(&httpUpstreamRecorder{resp: imagesRequestTimeoutForkResponse(imagesRequestTimeoutForkBody)})
-			svc.cfg.Gateway.LogUpstreamErrorBody = tc.logBody
-			account := newAccount()
-			parsed, err := svc.ParseOpenAIImagesRequest(c, reqBody)
-			require.NoError(t, err)
-			_, forwardErr := svc.ForwardImages(context.Background(), c, account, reqBody, parsed, "")
-			_ = svc.RestoreOpenAIImagesRequestTimeoutUserError(c, account, forwardErr)
-
-			require.Equal(t, events(wantCtx), events(c))
-		})
-	}
-
-	// 更早的一次真实换号（别的账号）留下的事件不受影响。
-	account := newOpenAIImagesAPIKeyAccount()
-	c, _ := newOpenAIImagesTestContext(t, []byte(`{}`))
-	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{AccountID: 7, UpstreamStatusCode: http.StatusBadGateway, Kind: "failover", UpstreamURL: "https://other.test/v1/images/generations"})
-	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{AccountID: account.ID, UpstreamStatusCode: http.StatusRequestTimeout, Kind: "failover"})
-	svc := newOpenAIImagesTestService(&httpUpstreamRecorder{})
-	_ = svc.RestoreOpenAIImagesRequestTimeoutUserError(c, account, &UpstreamFailoverError{StatusCode: http.StatusRequestTimeout, ResponseBody: []byte(imagesRequestTimeoutForkBody)})
-	got := events(c)
-	require.Len(t, got, 2)
-	require.Equal(t, "failover", got[0].Kind)
-	require.Equal(t, "https://other.test/v1/images/generations", got[0].UpstreamURL)
-	require.Equal(t, "http_error", got[1].Kind)
-}
-
-// stream=true 的请求在排队等槽位时，SSE ping 已按 200 提交了响应头，JSON 错误体写不出去。
-// 合并前函数在这种情况下什么都不写、照样返回类型化错误；这里必须一样（不补任何东西）。
-func TestRestoreOpenAIImagesRequestTimeoutUserError_HeadersCommittedBySlotWaitPing(t *testing.T) {
-	account := newOpenAIImagesAPIKeyAccount()
-	ping := func() (*gin.Context, *httptest.ResponseRecorder) {
-		c, rec := newOpenAIImagesTestContext(t, []byte(`{}`))
-		c.Header("Content-Type", "text/event-stream")
-		_, err := c.Writer.WriteString(":\n\n")
-		require.NoError(t, err)
-		return c, rec
-	}
-
-	wantCtx, wantRec := ping()
-	_, wantErr := newOpenAIImagesTestService(&httpUpstreamRecorder{}).handleOpenAIImagesErrorResponse(context.Background(), imagesRequestTimeoutForkResponse(imagesRequestTimeoutForkBody), wantCtx, account)
-	var wantTyped *OpenAIImagesUpstreamError
-	require.ErrorAs(t, wantErr, &wantTyped)
-
-	c, rec := ping()
-	svc := newOpenAIImagesTestService(&httpUpstreamRecorder{})
-	restored := svc.RestoreOpenAIImagesRequestTimeoutUserError(c, account, &UpstreamFailoverError{StatusCode: http.StatusRequestTimeout, ResponseBody: []byte(imagesRequestTimeoutForkBody)})
-
-	gotTyped, ok := restored.(*OpenAIImagesUpstreamError)
-	require.True(t, ok)
-	require.Equal(t, wantTyped.StatusCode, gotTyped.StatusCode)
-	require.Equal(t, wantTyped.Message, gotTyped.Message)
-	require.Equal(t, wantRec.Code, rec.Code)
-	require.Equal(t, wantRec.Body.String(), rec.Body.String())
-	require.Equal(t, ":\n\n", rec.Body.String(), "nothing is appended after the ping, exactly as before the merge")
-}
-
-// 「账号对 408 配了显式策略」的判定必须与真实的账号侧处理一致：挂上真正的 RateLimitService，
-// 让合并前函数 handleOpenAIImagesErrorResponse 自己决定换不换号，再看二开的还原是否做了同样的
-// 选择、写了同样的响应。前面几条用例的 rateLimitService 都是 nil，证明不了这一点。
-func TestRestoreOpenAIImagesRequestTimeoutUserError_AccountPolicyAgreesWithPreMergeHandler(t *testing.T) {
-	tempRule := func(extra map[string]any) map[string]any {
-		creds := map[string]any{
-			"temp_unschedulable_enabled": true,
-			"temp_unschedulable_rules": []any{map[string]any{
-				"error_code": float64(http.StatusRequestTimeout), "keywords": []any{"overloaded"}, "duration_minutes": float64(1),
-			}},
-		}
-		for k, v := range extra {
-			creds[k] = v
-		}
-		return creds
-	}
-	newSvc := func(up HTTPUpstream) *OpenAIGatewayService {
-		svc := newOpenAIImagesTestService(up)
-		svc.rateLimitService = &RateLimitService{accountRepo: &mockAccountRepoForGemini{}}
-		return svc
+	bodies := map[string]string{
+		"overloaded":   imagesRequestTimeoutForkBody,
+		"server_error": `{"error":{"message":"Upstream temporarily unavailable, please retry","type":"server_error"}}`,
+		"plain_text":   `Request Timeout`,
 	}
 	for _, tc := range []struct {
 		name       string
 		creds      map[string]any
+		rule       *ErrorPassthroughService
+		body       string
 		wantSwitch bool
 	}{
-		{"no_policy", nil, false},
-		{"pool_mode_no_policy", map[string]any{"pool_mode": true}, false},
-		{"custom_codes_list_408", map[string]any{"custom_error_codes_enabled": true, "custom_error_codes": []any{float64(http.StatusRequestTimeout)}}, true},
-		{"custom_codes_without_408", map[string]any{"custom_error_codes_enabled": true, "custom_error_codes": []any{float64(http.StatusTooManyRequests)}}, false},
-		{"temp_rule", tempRule(nil), true},
-		{"custom_codes_without_408_plus_temp_rule", tempRule(map[string]any{"custom_error_codes_enabled": true, "custom_error_codes": []any{float64(http.StatusTooManyRequests)}}), false},
-		{"pool_mode_plus_temp_rule", tempRule(map[string]any{"pool_mode": true}), true},
+		{"production_shape_pool_mode", poolMode, nil, "overloaded", false},
+		{"production_shape_server_error", poolMode, nil, "server_error", false},
+		{"plain_text_body", poolMode, nil, "plain_text", false},
+		{"no_pool_mode", nil, nil, "overloaded", false},
+		{"pool_mode_retry_lists_408", merge(poolMode, map[string]any{"pool_mode_retry_status_codes": []any{float64(http.StatusRequestTimeout)}}), nil, "overloaded", false},
+		{"custom_codes_without_408", customWithout408, nil, "overloaded", false},
+		{"custom_codes_without_408_plus_temp_rule", merge(customWithout408, tempRule), nil, "overloaded", false},
+		{"custom_codes_list_408", customWith408, nil, "overloaded", true},
+		{"temp_rule", tempRule, nil, "overloaded", true},
+		{"pool_mode_plus_temp_rule", merge(poolMode, tempRule), nil, "overloaded", true},
+		{"passthrough_rule", poolMode, passthroughRule(), "overloaded", false},
+		// 透传规则与账号策略同时命中：合并前透传规则优先，账号侧处理根本不执行。
+		{"passthrough_rule_beats_account_policy", customWith408, passthroughRule(), "overloaded", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			newAccount := func() *Account {
@@ -546,41 +339,84 @@ func TestRestoreOpenAIImagesRequestTimeoutUserError_AccountPolicyAgreesWithPreMe
 				}
 				return a
 			}
+			newSvc := func(up HTTPUpstream) *OpenAIGatewayService {
+				svc := newOpenAIImagesTestService(up)
+				svc.cfg.Gateway.LogUpstreamErrorBody = true
+				svc.rateLimitService = &RateLimitService{accountRepo: &mockAccountRepoForGemini{}}
+				return svc
+			}
 			reqBody := []byte(`{"model":"gpt-image-1","prompt":"draw"}`)
+			upstreamBody := bodies[tc.body]
 
-			// 裁判：合并前的真实函数。
+			// 裁判：合并前的原函数。
 			wantCtx, wantRec := newOpenAIImagesTestContext(t, reqBody)
-			_, wantErr := newSvc(&httpUpstreamRecorder{}).handleOpenAIImagesErrorResponse(context.Background(), imagesRequestTimeoutForkResponse(imagesRequestTimeoutForkBody), wantCtx, newAccount(), "gpt-image-1")
+			if tc.rule != nil {
+				BindErrorPassthroughService(wantCtx, tc.rule)
+			}
+			_, wantErr := newSvc(&httpUpstreamRecorder{}).handleOpenAIImagesErrorResponse(context.Background(), imagesRequestTimeoutForkResponse(upstreamBody), wantCtx, newAccount(), "gpt-image-1")
 			var wantFailover *UpstreamFailoverError
-			preMergeSwitched := errors.As(wantErr, &wantFailover)
-			require.Equal(t, tc.wantSwitch, preMergeSwitched, "pre-merge handler decision for this account shape")
+			require.Equal(t, tc.wantSwitch, errors.As(wantErr, &wantFailover), "pre-merge handler decision for this account shape")
 
-			// 现在：上游出口 + 二开还原。
+			// 现在：经 ForwardImages 走 API Key 出口。
 			c, rec := newOpenAIImagesTestContext(t, reqBody)
-			svc := newSvc(&httpUpstreamRecorder{resp: imagesRequestTimeoutForkResponse(imagesRequestTimeoutForkBody)})
-			account := newAccount()
+			if tc.rule != nil {
+				BindErrorPassthroughService(c, tc.rule)
+			}
+			upstream := &httpUpstreamRecorder{resp: imagesRequestTimeoutForkResponse(upstreamBody)}
+			svc := newSvc(upstream)
 			parsed, err := svc.ParseOpenAIImagesRequest(c, reqBody)
 			require.NoError(t, err)
-			_, forwardErr := svc.ForwardImages(context.Background(), c, account, reqBody, parsed, "")
-			restored := svc.RestoreOpenAIImagesRequestTimeoutUserError(c, account, forwardErr)
+			_, gotErr := svc.ForwardImages(WithOpenAIImagesPlainRequestTimeoutAsUserError(context.Background()), c, newAccount(), reqBody, parsed, "")
+
+			require.Len(t, upstream.requests, 1)
+			require.Equal(t, wantRec.Code, rec.Code)
+			require.Equal(t, wantRec.Body.String(), rec.Body.String(), "client response must be byte-identical")
+			require.Equal(t, wantCtx.Writer.Written(), c.Writer.Written())
+			require.Equal(t, imagesRequestTimeoutForkOpsEvents(wantCtx), imagesRequestTimeoutForkOpsEvents(c), "ops upstream error events must be identical")
+
 			var gotFailover *UpstreamFailoverError
-			require.Equal(t, preMergeSwitched, errors.As(restored, &gotFailover), "the restore must switch accounts exactly when the pre-merge handler did")
-			if preMergeSwitched {
-				require.False(t, c.Writer.Written(), "a failover must leave the response unwritten")
+			if tc.wantSwitch {
+				require.ErrorAs(t, gotErr, &gotFailover)
+				require.Equal(t, *wantFailover, *gotFailover, "the failover handed to the handler must be identical, response headers included")
+				require.Equal(t, "req-408", gotFailover.ResponseHeaders.Get("X-Request-Id"))
 				return
 			}
-			require.Equal(t, wantRec.Code, rec.Code)
-			require.Equal(t, wantRec.Body.String(), rec.Body.String())
+			require.NotErrorAs(t, gotErr, &gotFailover)
+			wantTyped, ok := wantErr.(*OpenAIImagesUpstreamError)
+			require.True(t, ok)
+			gotTyped, ok := gotErr.(*OpenAIImagesUpstreamError)
+			require.True(t, ok)
+			require.Equal(t, *wantTyped, *gotTyped)
 		})
 	}
 }
 
-// TestOpenAIImagesRequestTimeoutForkHooksPresent 钉住五处 hook。
+// stream=true 的请求在排队等槽位时，SSE ping 已按 200 提交了响应头，JSON 错误体写不出去。
+// 合并前函数在这种情况下什么都不写、照样返回类型化错误；现在走的是同一个函数，结果相同。
+func TestOpenAIImagesRequestTimeoutFork_APIKeyExitAfterSlotWaitPing(t *testing.T) {
+	reqBody := []byte(`{"model":"gpt-image-1","prompt":"draw","stream":true}`)
+	c, rec := newOpenAIImagesTestContext(t, reqBody)
+	c.Header("Content-Type", "text/event-stream")
+	_, err := c.Writer.WriteString(":\n\n")
+	require.NoError(t, err)
+
+	svc := newOpenAIImagesTestService(&httpUpstreamRecorder{resp: imagesRequestTimeoutForkResponse(imagesRequestTimeoutForkBody)})
+	parsed, err := svc.ParseOpenAIImagesRequest(c, reqBody)
+	require.NoError(t, err)
+	_, gotErr := svc.ForwardImages(WithOpenAIImagesPlainRequestTimeoutAsUserError(context.Background()), c, newOpenAIImagesAPIKeyAccount(), reqBody, parsed, "")
+
+	var upErr *OpenAIImagesUpstreamError
+	require.ErrorAs(t, gotErr, &upErr)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, ":\n\n", rec.Body.String(), "nothing is appended after the ping, exactly as before the merge")
+}
+
+// TestOpenAIImagesRequestTimeoutForkHooksPresent 钉住六处 hook 行。
 //
-// 为什么要读源码：四个二开出口的 hook 都是把上游的 shouldFailoverOpenAIUpstreamResponse 换成
-// 二开判定，handler 的 hook 是在 ForwardImages 返回值上套一层。合并冲突若取了上游那一行，编译和
-// 其它用例都照常通过，只是生图的 408 又悄悄变回「换十次号、最后回 502」。行为用例覆盖了每个
-// 出口，这里再从源码层面兜一道，报错信息直接指向丢失的那一行。
+// 为什么要读源码：每一处都是把上游的 shouldFailoverOpenAIUpstreamResponse 换成二开判定（或在
+// handler 的 ForwardImages 调用上套一层 ctx 标记）。合并冲突若取了上游那一行，编译和其它用例都
+// 照常通过，只是生图的 408 又悄悄变回「换十次号、最后回 502」。行为用例覆盖了每个出口，这里
+// 再从源码层面兜一道，报错信息直接指向丢失的那一行。
 func TestOpenAIImagesRequestTimeoutForkHooksPresent(t *testing.T) {
 	forkPredicate := regexp.MustCompile(`s\.shouldFailoverOpenAIImagesUpstreamResponse\(account, resp\.StatusCode, upstreamMsg, respBody\)`)
 	for file, want := range map[string]int{
@@ -594,20 +430,19 @@ func TestOpenAIImagesRequestTimeoutForkHooksPresent(t *testing.T) {
 		require.NotRegexp(t, regexp.MustCompile(`s\.shouldFailoverOpenAIUpstreamResponse\(`), string(src), "%s must not call the shared predicate directly", file)
 	}
 
+	apiKeyExit, err := os.ReadFile("openai_images.go")
+	require.NoError(t, err)
+	require.Regexp(t,
+		regexp.MustCompile(`s\.shouldFailoverOpenAIImagesAPIKeyUpstreamResponse\(ctx, account, resp\.StatusCode, upstreamMsg, respBody\)`),
+		string(apiKeyExit),
+		"openai_images.go: the API-key exit must consult the context marker")
+	require.NotRegexp(t, regexp.MustCompile(`s\.shouldFailoverOpenAIUpstreamResponse\(`), string(apiKeyExit),
+		"openai_images.go must not call the shared predicate directly")
+
 	handlerSrc, err := os.ReadFile("../handler/openai_images.go")
 	require.NoError(t, err)
 	require.Regexp(t,
-		regexp.MustCompile(`h\.gatewayService\.RestoreOpenAIImagesRequestTimeoutUserError\(c, account, err\)`),
+		regexp.MustCompile(`h\.gatewayService\.ForwardImages\(service\.WithOpenAIImagesPlainRequestTimeoutAsUserError\(requestCtx\), c, account, body, parsed, channelMapping\.MappedModel\)`),
 		string(handlerSrc),
-		"handler/openai_images.go must restore the plain-408 failover from the upstream API-key exit")
-}
-
-func TestOpenAIImagesRequestTimeoutFork_RestoreNeedsContext(t *testing.T) {
-	svc := newOpenAIImagesTestService(&httpUpstreamRecorder{})
-	failover := &UpstreamFailoverError{StatusCode: http.StatusRequestTimeout, ResponseBody: []byte(imagesRequestTimeoutForkBody)}
-	require.Same(t, error(failover), svc.RestoreOpenAIImagesRequestTimeoutUserError(nil, newOpenAIImagesAPIKeyAccount(), failover))
-
-	c, _ := gin.CreateTestContext(httptest.NewRecorder())
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
-	require.Same(t, error(failover), svc.RestoreOpenAIImagesRequestTimeoutUserError(c, nil, failover))
+		"handler/openai_images.go must mark the context it passes to ForwardImages")
 }

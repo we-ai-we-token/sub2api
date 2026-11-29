@@ -19,8 +19,8 @@ import (
 )
 
 // 二开：生图链路上的「纯 408」保持 v0.2.24 之前的语义（service/openai_images_request_timeout_fork.go）。
-// 这里从 Images handler 走完整条 API Key 链路：上游出口对 408 返回 failover，handler 里那一行
-// hook 把它还原成用户侧错误。
+// 这里从 Images handler 走完整条 API Key 链路：handler 在 ctx 上打标记，上游出口那一行据此
+// 不把纯 408 判成 failover，落回合并前的原函数。
 
 const openAIImagesRequestTimeoutForkBody = `{"error":{"message":"Model is overloaded, please retry later","type":"rate_limit_error"}}`
 
@@ -157,20 +157,7 @@ func TestOpenAIImagesRequestTimeoutFork_CustomErrorCodesWithout408StayMasked(t *
 	require.NotContains(t, got.rec.Body.String(), "overloaded")
 }
 
-// 对照组一：账号把 408 列进自定义错误码（管理员明确要它停调并换号）时不接管，
-// 走的是通用换号与通用耗尽出口——与上面几条的响应形状不同，说明两个出口确实分得开。
-func TestOpenAIImagesRequestTimeoutFork_CustomErrorCodesListing408StillFailOver(t *testing.T) {
-	got := runOpenAIImagesRequestTimeoutFork(t, 3, http.StatusRequestTimeout, openAIImagesRequestTimeoutForkBody, map[string]any{
-		"custom_error_codes_enabled": true,
-		"custom_error_codes":         []any{float64(http.StatusRequestTimeout)},
-	})
-
-	require.Len(t, got.calls, 3, "an explicit account policy on 408 keeps upstream's failover")
-	require.Equal(t, http.StatusBadGateway, got.rec.Code, got.rec.Body.String())
-	require.Equal(t, "Upstream request failed", gjson.GetBytes(got.rec.Body.Bytes(), "error.message").String())
-}
-
-// 对照组二：其它 failover 状态码不受影响。
+// 对照组：其它 failover 状态码不受影响。
 func TestOpenAIImagesRequestTimeoutFork_OtherStatusesKeepFailingOver(t *testing.T) {
 	got := runOpenAIImagesRequestTimeoutFork(t, 4, http.StatusBadGateway, `{"error":{"message":"upstream down","type":"upstream_error"}}`, nil)
 

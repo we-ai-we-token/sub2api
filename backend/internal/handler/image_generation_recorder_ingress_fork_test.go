@@ -14,37 +14,47 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// 二开生图记录的计时起点：上游 v0.2.24 起请求体由 RejectConflictingRequestFields 在 handler
-// 之前读完，auth_ms / total_ms 必须从读体之前算起，否则「客户端上传慢」从记录里整段消失。
+// 二开生图记录的计时：上游 v0.2.24 起请求体由 RejectConflictingRequestFields 在 handler 之前读完，
+// 「读请求体」这段时间要加回 auth_ms / total_ms（合并前它发生在 handler 里），不多不少。
 
-func newImageRecordIngressForkContext(t *testing.T) *gin.Context {
+func newImageRecordIngressForkContext(t *testing.T, path string) *gin.Context {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/edits", nil)
+	c.Request = httptest.NewRequest(http.MethodPost, path, nil)
 	return c
 }
 
-func TestImageGenerationRecord_IngressStartCoversPreHandlerTime(t *testing.T) {
-	c := newImageRecordIngressForkContext(t)
-	middleware2.WithGatewayIngressStart(func(*gin.Context) {})(c)
-	ingress, ok := middleware2.GatewayIngressStart(c)
+// markImageRecordBodyRead 用真实的两个 hook 在 context 上留下一段不短于 d 的「读请求体」耗时。
+func markImageRecordBodyRead(t *testing.T, c *gin.Context, d time.Duration) time.Duration {
+	t.Helper()
+	middleware2.WithGatewayIngressStart(func(c *gin.Context) {
+		time.Sleep(d)
+		middleware2.MarkGatewayBodyReadDone(c)
+	})(c)
+	readDuration, ok := middleware2.GatewayBodyReadDuration(c)
 	require.True(t, ok)
+	require.GreaterOrEqual(t, readDuration, d)
+	return readDuration
+}
 
-	// handler 入口比入口时刻晚 2s：这 2s 就是中间件读客户端上传体的时间。
-	handlerStart := ingress.Add(2 * time.Second)
+func TestImageGenerationRecord_BodyReadTimeIsAddedBack(t *testing.T) {
+	c := newImageRecordIngressForkContext(t, "/v1/images/edits")
+	readDuration := markImageRecordBodyRead(t, c, 20*time.Millisecond)
+
+	handlerStart := time.Now()
 	st := newImageGenerationRecordState(c, nil, service.PlatformOpenAI, "gpt-image-2", false, handlerStart)
-	require.True(t, st.startedAt.Equal(ingress), "total_ms must be measured from before the body was read")
-	require.Equal(t, int64(2000), st.preHandlerMs)
+	require.True(t, st.startedAt.Equal(handlerStart.Add(-readDuration)), "total_ms = handler time + exactly the body read time")
+	require.Equal(t, readDuration.Milliseconds(), st.preHandlerMs)
 
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, 10)
 	input := buildImageGenerationRecordInput(c, st)
 	require.NotNil(t, input.AuthMs)
-	require.Equal(t, int64(2010), *input.AuthMs, "auth_ms keeps meaning 'handler pre-routing time including the client upload'")
+	require.Equal(t, 10+readDuration.Milliseconds(), *input.AuthMs, "auth_ms keeps meaning 'handler pre-routing time including the client upload'")
 }
 
-func TestImageGenerationRecord_WithoutIngressStartKeepsHandlerStart(t *testing.T) {
-	c := newImageRecordIngressForkContext(t)
+func TestImageGenerationRecord_WithoutBodyReadMarksKeepsHandlerStart(t *testing.T) {
+	c := newImageRecordIngressForkContext(t, "/v1/images/edits")
 	handlerStart := time.Now()
 	st := newImageGenerationRecordState(c, nil, service.PlatformOpenAI, "gpt-image-2", false, handlerStart)
 	require.True(t, st.startedAt.Equal(handlerStart))
@@ -54,34 +64,41 @@ func TestImageGenerationRecord_WithoutIngressStartKeepsHandlerStart(t *testing.T
 	input := buildImageGenerationRecordInput(c, st)
 	require.NotNil(t, input.AuthMs)
 	require.Equal(t, int64(10), *input.AuthMs)
+
+	// 只有起始时刻、没有读完时刻（例如中间件读体失败后中止）：量不到，不加。
+	half := newImageRecordIngressForkContext(t, "/v1/images/edits")
+	middleware2.WithGatewayIngressStart(func(*gin.Context) {})(half)
+	_, ok := middleware2.GatewayBodyReadDuration(half)
+	require.False(t, ok)
+	// 没有起始时刻时，读完时刻也不记。
+	orphan := newImageRecordIngressForkContext(t, "/v1/images/edits")
+	middleware2.MarkGatewayBodyReadDone(orphan)
+	_, ok = middleware2.GatewayBodyReadDuration(orphan)
+	require.False(t, ok)
 }
 
-// 打点之前就早退的请求（审核拒绝、没抢到槽等）auth_ms 一直是 NULL，这条口径不变。
+// 打点之前就早退的请求（审核拒绝、没抢到槽等）auth_ms 一直是 NULL，这条口径不变；
+// total_ms 仍然含读请求体的时间（合并前这类请求也是在 handler 里读完请求体之后才早退的）。
 func TestImageGenerationRecord_EarlyExitAuthMsStaysNil(t *testing.T) {
-	c := newImageRecordIngressForkContext(t)
-	middleware2.WithGatewayIngressStart(func(*gin.Context) {})(c)
-	ingress, _ := middleware2.GatewayIngressStart(c)
+	c := newImageRecordIngressForkContext(t, "/v1/images/edits")
+	readDuration := markImageRecordBodyRead(t, c, 5*time.Millisecond)
 
-	st := newImageGenerationRecordState(c, nil, service.PlatformOpenAI, "gpt-image-2", false, ingress.Add(time.Second))
-	require.True(t, st.startedAt.Equal(ingress), "total_ms of early-exit rows still starts before the upload")
+	handlerStart := time.Now()
+	st := newImageGenerationRecordState(c, nil, service.PlatformOpenAI, "gpt-image-2", false, handlerStart)
+	require.True(t, st.startedAt.Equal(handlerStart.Add(-readDuration)))
 	input := buildImageGenerationRecordInput(c, st)
 	require.Nil(t, input.AuthMs)
 }
 
-// 同一请求里只记第一次：白名单中间件在多条链上复用同一个包装，不能被后挂的覆盖。
-func TestWithGatewayIngressStart_KeepsFirstTimestamp(t *testing.T) {
-	c := newImageRecordIngressForkContext(t)
-	wrapped := middleware2.WithGatewayIngressStart(func(*gin.Context) {})
-	wrapped(c)
-	first, ok := middleware2.GatewayIngressStart(c)
-	require.True(t, ok)
+// 同一请求里两个时刻都只记第一次。
+func TestGatewayBodyReadMarks_KeepFirstTimestamps(t *testing.T) {
+	c := newImageRecordIngressForkContext(t, "/v1/images/edits")
+	first := markImageRecordBodyRead(t, c, 5*time.Millisecond)
 	time.Sleep(5 * time.Millisecond)
-	wrapped(c)
-	second, _ := middleware2.GatewayIngressStart(c)
-	require.True(t, second.Equal(first))
-
-	_, ok = middleware2.GatewayIngressStart(newImageRecordIngressForkContext(t))
-	require.False(t, ok)
+	middleware2.WithGatewayIngressStart(func(c *gin.Context) { middleware2.MarkGatewayBodyReadDone(c) })(c)
+	again, ok := middleware2.GatewayBodyReadDuration(c)
+	require.True(t, ok)
+	require.Equal(t, first, again)
 }
 
 // slowUploadBody 模拟慢上传：读到末尾之前先阻塞一段时间，并记下第一次被读的时刻。
@@ -101,28 +118,45 @@ func (b *slowUploadBody) Read(p []byte) (int, error) {
 
 func (b *slowUploadBody) Close() error { return nil }
 
-// 端到端走一遍真实的中间件顺序（白名单准入 → 字段歧义拒绝 → handler）。
+// 端到端走一遍真实的中间件顺序（白名单准入 → 字段歧义拒绝 → 后续中间件 → handler）。
 //
 // 断言都不依赖耗时上限，负载高的 CI 机器上也不会抖：
-//   - 「请求体在 handler 开始计时之前就被读过了」是一个先后关系（这就是上游读体前移带来的口径
-//     变化，也说明不加锚点时上传耗时必然落在计时区间之外）；
-//   - 加上锚点后 auth_ms / total_ms 不小于上传耗时，是下界。
+//   - 「请求体在 handler 开始计时之前就被读过了」是一个先后关系（上游读体前移带来的口径变化）；
+//   - 加回之后 auth_ms / total_ms 不小于上传耗时，是下界；
+//   - 加回的恰好是「读请求体」那一段：计时起点 = handler 入口 − 读请求体耗时，后面中间件花的
+//     时间（这里故意让一个中间件睡一会儿）不在里面，是一个等式。
 func TestImageGenerationRecord_UploadTimeSurvivesBodyReadingMiddleware(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const uploadDelay = 120 * time.Millisecond
+	const laterMiddlewareDelay = 40 * time.Millisecond
 
-	run := func(rejectConflicting gin.HandlerFunc) (authMs, totalMs int64, bodyReadBeforeHandler bool) {
+	type outcome struct {
+		authMs, totalMs       int64
+		bodyReadBeforeHandler bool
+		startedAt             time.Time
+		requestStart          time.Time
+		readDuration          time.Duration
+		measured              bool
+	}
+	run := func(rejectConflicting gin.HandlerFunc) outcome {
+		var out outcome
 		upload := &slowUploadBody{r: strings.NewReader(`{"model":"gpt-image-2","prompt":"a cat"}`), delay: uploadDelay}
 		router := gin.New()
-		router.Use(middleware2.GroupModelAllowlist(), rejectConflicting)
+		router.Use(middleware2.GroupModelAllowlist(), rejectConflicting, func(c *gin.Context) {
+			time.Sleep(laterMiddlewareDelay) // 合成路由 / 分组校验等后续中间件
+			c.Next()
+		})
 		router.POST("/v1/images/edits", func(c *gin.Context) {
 			requestStart := time.Now() // 与三个生图 handler 的第一行相同
-			bodyReadBeforeHandler = !upload.firstRead.IsZero() && upload.firstRead.Before(requestStart)
+			out.requestStart = requestStart
+			out.bodyReadBeforeHandler = !upload.firstRead.IsZero() && upload.firstRead.Before(requestStart)
+			out.readDuration, out.measured = middleware2.GatewayBodyReadDuration(c)
 			st := newImageGenerationRecordState(c, nil, service.PlatformOpenAI, "gpt-image-2", false, requestStart)
+			out.startedAt = st.startedAt
 			service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 			input := buildImageGenerationRecordInput(c, st)
 			require.NotNil(t, input.AuthMs)
-			authMs, totalMs = *input.AuthMs, input.TotalMs
+			out.authMs, out.totalMs = *input.AuthMs, input.TotalMs
 			c.Status(http.StatusNoContent)
 		})
 		req := httptest.NewRequest(http.MethodPost, "/v1/images/edits", nil)
@@ -132,24 +166,34 @@ func TestImageGenerationRecord_UploadTimeSurvivesBodyReadingMiddleware(t *testin
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
 		require.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
-		return authMs, totalMs, bodyReadBeforeHandler
+		return out
 	}
 
-	_, _, readBefore := run(middleware2.RejectConflictingRequestFields())
-	require.True(t, readBefore, "premise: RejectConflictingRequestFields reads the body before the handler starts timing")
+	// 不加二开的包装：请求体在 handler 计时之前读完，且量不到读取耗时。
+	plain := run(middleware2.RejectConflictingRequestFields())
+	require.True(t, plain.bodyReadBeforeHandler, "premise: RejectConflictingRequestFields reads the body before the handler starts timing")
+	require.False(t, plain.measured)
+	require.True(t, plain.startedAt.Equal(plain.requestStart))
 
-	authMs, totalMs, readBefore := run(middleware2.WithGatewayIngressStart(middleware2.RejectConflictingRequestFields()))
-	require.True(t, readBefore)
-	require.GreaterOrEqual(t, authMs, uploadDelay.Milliseconds())
-	require.GreaterOrEqual(t, totalMs, uploadDelay.Milliseconds())
+	got := run(middleware2.WithGatewayIngressStart(middleware2.RejectConflictingRequestFields()))
+	require.True(t, got.bodyReadBeforeHandler)
+	require.True(t, got.measured)
+	require.GreaterOrEqual(t, got.readDuration, uploadDelay)
+	require.GreaterOrEqual(t, got.authMs, uploadDelay.Milliseconds())
+	require.GreaterOrEqual(t, got.totalMs, uploadDelay.Milliseconds())
+	require.True(t, got.startedAt.Equal(got.requestStart.Add(-got.readDuration)),
+		"only the body read is added back; time spent in later middlewares stays outside, as before the merge")
 }
 
 // 开了模型白名单的分组，合并前请求体就由白名单中间件先读，上传耗时本来不在 auth_ms / total_ms
-// 里。时刻记在白名单之后，这一点保持不变：请求体被读的时刻早于记下的入口时刻。
+// 里。现在也一样：白名单中间件读完之后，字段歧义中间件拿到的是已读好的请求体，量到的读取耗时
+// 不包含那次上传。
 func TestImageGenerationRecord_AllowlistGroupsKeepUploadOutsideLikeBefore(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	upload := &slowUploadBody{r: strings.NewReader(`{"model":"gpt-image-2","prompt":"a cat"}`), delay: 30 * time.Millisecond}
-	var readBeforeStamp, stamped bool
+	const uploadDelay = 300 * time.Millisecond
+	upload := &slowUploadBody{r: strings.NewReader(`{"model":"gpt-image-2","prompt":"a cat"}`), delay: uploadDelay}
+	var readDuration time.Duration
+	var measured bool
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
 		c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{ID: 1, Group: &service.Group{
@@ -160,9 +204,7 @@ func TestImageGenerationRecord_AllowlistGroupsKeepUploadOutsideLikeBefore(t *tes
 	})
 	router.Use(middleware2.GroupModelAllowlist(), middleware2.WithGatewayIngressStart(middleware2.RejectConflictingRequestFields()))
 	router.POST("/v1/images/edits", func(c *gin.Context) {
-		ingress, ok := middleware2.GatewayIngressStart(c)
-		stamped = ok
-		readBeforeStamp = ok && !upload.firstRead.IsZero() && upload.firstRead.Before(ingress)
+		readDuration, measured = middleware2.GatewayBodyReadDuration(c)
 		c.Status(http.StatusNoContent)
 	})
 	req := httptest.NewRequest(http.MethodPost, "/v1/images/edits", nil)
@@ -172,27 +214,46 @@ func TestImageGenerationRecord_AllowlistGroupsKeepUploadOutsideLikeBefore(t *tes
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
-	require.True(t, stamped)
-	require.True(t, readBeforeStamp, "the allowlist middleware reads the upload before the stamp, so it stays outside auth_ms / total_ms as before the merge")
+	require.False(t, upload.firstRead.IsZero(), "premise: the allowlist middleware read the upload")
+	require.True(t, measured)
+	// 已读好的请求体再「读」一次只是取回同一块内存；上界留了一半的余量，远离抖动。
+	require.Less(t, readDuration, uploadDelay/2, "the upload happened in the allowlist middleware, so it is not part of the measured read")
 }
 
-// 异步生图任务（/v1/images/*/async）用 c.Copy() 重入同步 handler，入口时刻会随 Keys 一起被拷贝。
-// 异步行只计后台执行这一段：提交请求的上传 / 审核 / 建任务耗时不能并进来。
-func TestImageGenerationRecord_AsyncTaskReentryIgnoresIngressStart(t *testing.T) {
-	c := newImageRecordIngressForkContext(t)
-	middleware2.WithGatewayIngressStart(func(*gin.Context) {})(c)
-	ingress, ok := middleware2.GatewayIngressStart(c)
-	require.True(t, ok)
+// composite 分组经过合成路由中间件的链（/v1/images/*）：合并前请求体由那个中间件在 handler 之前
+// 读完，不在计时区间内，照旧不加。Gemini 原生链（/v1beta）上合并前由 handler 读，照常加。
+func TestImageGenerationRecord_CompositeRouteGroupsKeepUploadOutsideLikeBefore(t *testing.T) {
+	composite := &service.APIKey{ID: 1, Group: &service.Group{ID: 1, Platform: service.PlatformComposite}}
+
+	c := newImageRecordIngressForkContext(t, "/v1/images/edits")
+	markImageRecordBodyRead(t, c, 5*time.Millisecond)
+	handlerStart := time.Now()
+	st := newImageGenerationRecordState(c, composite, service.PlatformOpenAI, "gpt-image-2", false, handlerStart)
+	require.True(t, st.startedAt.Equal(handlerStart))
+	require.Zero(t, st.preHandlerMs)
+
+	native := newImageRecordIngressForkContext(t, "/v1beta/models/gemini-3-pro-image-preview:generateContent")
+	readDuration := markImageRecordBodyRead(t, native, 5*time.Millisecond)
+	handlerStart = time.Now()
+	st = newImageGenerationRecordState(native, composite, service.PlatformGemini, "gemini-3-pro-image-preview", false, handlerStart)
+	require.True(t, st.startedAt.Equal(handlerStart.Add(-readDuration)))
+}
+
+// 异步生图任务（/v1/images/*/async）用 c.Copy() 重入同步 handler，两个时刻会随 Keys 一起被拷贝。
+// 异步行只计后台执行这一段：提交请求读请求体的时间不能加进来。
+func TestImageGenerationRecord_AsyncTaskReentryIgnoresBodyReadTime(t *testing.T) {
+	c := newImageRecordIngressForkContext(t, "/v1/images/generations/async")
+	markImageRecordBodyRead(t, c, 5*time.Millisecond)
 
 	// 用真实的任务上下文构造函数：它负责 c.Copy() 与 MarkImagesAsyncManaged，
 	// 以后合并若丢了那一行标记，这条用例会红。
 	taskCtx, _, cancel, err := newAsyncImageContext(c, []byte(`{"model":"gpt-image-2","prompt":"a cat"}`), time.Minute)
 	require.NoError(t, err)
 	defer cancel()
-	_, copied := middleware2.GatewayIngressStart(taskCtx)
-	require.True(t, copied, "premise: c.Copy() carries the ingress stamp into the task context; otherwise the guard under test is dead code")
+	_, copied := middleware2.GatewayBodyReadDuration(taskCtx)
+	require.True(t, copied, "premise: c.Copy() carries the marks into the task context; otherwise the guard under test is dead code")
 
-	handlerStart := ingress.Add(2 * time.Second)
+	handlerStart := time.Now()
 	st := newImageGenerationRecordState(taskCtx, nil, service.PlatformOpenAI, "gpt-image-2", false, handlerStart)
 	require.True(t, st.startedAt.Equal(handlerStart), "async rows measure the background execution only")
 	require.Zero(t, st.preHandlerMs)

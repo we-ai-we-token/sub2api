@@ -52,6 +52,7 @@ func RejectConflictingRequestFields() gin.HandlerFunc {
 			AbortWithRequestBodyReadFailure(c, "middleware.request_field_conflict", err)
 			return
 		}
+		MarkGatewayBodyReadDone(c) // 二开：记下请求体读完的时刻（只写 context），生图记录计时用，见 gateway_ingress_start_fork.go
 		if doc := requestmodel.TrimUTF8BOM(body); len(doc) != len(body) && requestmodel.LooksLikeJSON(doc) {
 			body = doc
 		}
