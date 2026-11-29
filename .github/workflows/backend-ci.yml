@@ -9,6 +9,10 @@ permissions:
 
 jobs:
   shell:
+    # 二开：只在上游仓库跑。这个 job 测的是上游的 Apple container 部署脚本（Mac 本机部署用），
+    # 二开生产是 Linux Docker、走 deploy/production/，用不上；macOS runner 分不到时会排 15 分钟
+    # 后被取消并把整个 run 标红（2026-11-18 连续 4 次）。
+    if: github.repository == 'Wei-Shaw/sub2api'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v6
