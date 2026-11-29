@@ -122,14 +122,17 @@ func isOpenAIImagesAPIKeyPlainRequestTimeoutFailover(account *Account, failoverE
 // 日志也按合并前补齐。账号侧的副作用（handleOpenAIAccountUpstreamError）上游的 failover 出口
 // 已经执行过，这里不再重复。
 //
-// 两个例外：
-//   - 类型化之后会被 handler 判成「可重试」的 408（type / code 为 server_error、
-//     service_unavailable_error，或瞬态处理文案）不接管，原样交回上游的 failover。handler 对这类
-//     错误走的是换号分支，响应一旦先写出，就会落进「已写出、跳过换号」那条路，在 408 JSON 后面
-//     再追加一帧错误（合并前的 handleOpenAIImagesErrorResponse 有这个双写的洞，二开 codex 出口
-//     早就不这么做了）。
-//   - stream=true 的请求在排队等槽位时可能已被 SSE ping 按 200 提交了响应头，JSON 写不出去。
-//     合并前这种情况客户端只看到 ping 之后 EOF；这里补一帧流内 error，不把错误吞掉。
+// 返回值包了一层 openAIImagesRestoredRequestTimeoutError（errors.As 仍能取到里面的
+// *OpenAIImagesUpstreamError）。原因：上游有一部分 408 的 error.type 是 server_error（生产上
+// adobe 中转的 "Upstream temporarily unavailable" / "temporary image reference failure" /
+// "Image generation timed out"，约占生图 408 的千分之二），handler 把这种类型化错误判成
+// 「可重试」、走换号分支——合并前因为响应已经写出，它不换号，而是在 408 JSON 后面再追加一帧
+// SSE 错误（响应体被写了两次）。客户端要的是「408 立刻原样返回」，所以被还原的 408 一律让
+// handler 按用户侧错误收尾：状态码和 JSON 与合并前相同，只是不再有后面那段多余的 SSE 文本。
+// handler 用 IsOpenAIImagesRestoredRequestTimeout 认这个标记。
+//
+// 一个边角：stream=true 的请求在排队等槽位时可能已被 SSE ping 按 200 提交了响应头，JSON 写不
+// 出去。合并前这种情况客户端只看到 ping 之后 EOF；这里补一帧流内 error，不把错误吞掉。
 func (s *OpenAIGatewayService) RestoreOpenAIImagesRequestTimeoutUserError(c *gin.Context, account *Account, err error) error {
 	var failoverErr *UpstreamFailoverError
 	if err == nil || c == nil || !errors.As(err, &failoverErr) {
@@ -165,11 +168,6 @@ func (s *OpenAIGatewayService) RestoreOpenAIImagesRequestTimeoutUserError(c *gin
 	} else {
 		upErr = openAIImagesUpstreamErrorFromHTTP(failoverErr.StatusCode, failoverErr.ResponseHeaders, body)
 	}
-	// 判的是最终要写出的 upErr 而不是原始 body：透传规则可能把可重试的上游体改写成自定义文案，
-	// 那种情况合并前只写一次，应继续接管。
-	if IsRetryableOpenAIImagesUpstreamError(upErr) {
-		return err
-	}
 
 	upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(body)))
 	upstreamDetail := ""
@@ -194,7 +192,24 @@ func (s *OpenAIGatewayService) RestoreOpenAIImagesRequestTimeoutUserError(c *gin
 	if !writeOpenAIImagesUpstreamErrorResponse(c, upErr) {
 		writeOpenAIImagesRequestTimeoutStreamError(c, upErr)
 	}
-	return upErr
+	return &openAIImagesRestoredRequestTimeoutError{upstream: upErr}
+}
+
+// openAIImagesRestoredRequestTimeoutError 标记「这是被还原成用户侧错误的纯 408，响应已经写出」。
+type openAIImagesRestoredRequestTimeoutError struct {
+	upstream *OpenAIImagesUpstreamError
+}
+
+func (e *openAIImagesRestoredRequestTimeoutError) Error() string { return e.upstream.Error() }
+
+func (e *openAIImagesRestoredRequestTimeoutError) Unwrap() error { return e.upstream }
+
+// IsOpenAIImagesRestoredRequestTimeout 供 Images handler 判断 err 是不是
+// RestoreOpenAIImagesRequestTimeoutUserError 还原出来的 408：是的话一律按用户侧错误收尾，
+// 不看它的 error.type 是否属于「可重试」。
+func IsOpenAIImagesRestoredRequestTimeout(err error) bool {
+	var restored *openAIImagesRestoredRequestTimeoutError
+	return errors.As(err, &restored)
 }
 
 // writeOpenAIImagesRequestTimeoutStreamError 在响应头已经按 SSE 提交、JSON 错误体写不出去时，

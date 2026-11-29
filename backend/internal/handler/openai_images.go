@@ -316,7 +316,8 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 				)
 			} else {
 				var imageUpstreamErr *service.OpenAIImagesUpstreamError
-				if errors.As(err, &imageUpstreamErr) && !service.IsRetryableOpenAIImagesUpstreamError(imageUpstreamErr) {
+				// 二开：被还原的上游 408 一律按用户侧错误收尾（哪怕 error.type 是 server_error），见 service/openai_images_request_timeout_fork.go
+				if errors.As(err, &imageUpstreamErr) && (!service.IsRetryableOpenAIImagesUpstreamError(imageUpstreamErr) || service.IsOpenAIImagesRestoredRequestTimeout(err)) {
 					h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, requestModel, false, result), true, nil)
 					h.recordOpenAIImagesSafetyRefusal(c, apiKey, account, clientRequestModel, parsed.Prompt, imageUpstreamErr)
 					reqLog.Warn("openai.images.upstream_user_error",

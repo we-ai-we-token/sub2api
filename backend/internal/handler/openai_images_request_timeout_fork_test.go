@@ -178,14 +178,24 @@ func TestOpenAIImagesRequestTimeoutFork_OtherStatusesKeepFailingOver(t *testing.
 	require.Equal(t, http.StatusBadGateway, got.rec.Code, got.rec.Body.String())
 }
 
-// 对照组三：type 为 server_error 的 408 在 handler 眼里是「可重试」的，二开不接管——否则响应先被
-// 写出、handler 再追加一帧错误，客户端收到的是 JSON 后面拼着 SSE 文本。交回上游流程后是未写响应
-// 的干净换号，最后只写一次。
-func TestOpenAIImagesRequestTimeoutFork_RetryableTyped408IsNotDoubleWritten(t *testing.T) {
-	got := runOpenAIImagesRequestTimeoutFork(t, 3, http.StatusRequestTimeout, `{"error":{"message":"boom","type":"server_error"}}`, nil)
+// 生产上约千分之二的生图 408 带 error.type=server_error（adobe 中转的 "Upstream temporarily
+// unavailable" 等）。handler 把这种类型判成「可重试」，但 408 的要求是立刻原样返回：只打一次上游、
+// 不换号、客户端拿到 408 和上游文案，响应体只写一次（合并前这类请求的 408 JSON 后面还拼着一段
+// 多余的 SSE 错误帧；直接跟上游新流程走的话则会换号、最后变成 502）。
+func TestOpenAIImagesRequestTimeoutFork_ServerErrorTyped408ReturnsUpstream408Once(t *testing.T) {
+	for _, upstreamBody := range []string{
+		`{"error":{"message":"Upstream temporarily unavailable, please retry","type":"server_error"}}`,
+		`{"error":{"message":"Image generation timed out","type":"server_error"}}`,
+	} {
+		for _, accountCount := range []int{1, 3} {
+			got := runOpenAIImagesRequestTimeoutFork(t, accountCount, http.StatusRequestTimeout, upstreamBody, map[string]any{"pool_mode": true})
 
-	require.Len(t, got.calls, 3)
-	require.True(t, gjson.ValidBytes(got.rec.Body.Bytes()), "the response must be written exactly once: %s", got.rec.Body.String())
-	require.NotContains(t, got.rec.Body.String(), "event: error")
-	require.Equal(t, http.StatusBadGateway, got.rec.Code, got.rec.Body.String())
+			require.Len(t, got.calls, 1, upstreamBody)
+			require.Equal(t, http.StatusRequestTimeout, got.rec.Code, got.rec.Body.String())
+			require.True(t, gjson.ValidBytes(got.rec.Body.Bytes()), "the response must be written exactly once: %s", got.rec.Body.String())
+			require.NotContains(t, got.rec.Body.String(), "event: error")
+			require.Equal(t, "server_error", gjson.GetBytes(got.rec.Body.Bytes(), "error.type").String())
+			require.Equal(t, gjson.Get(upstreamBody, "error.message").String(), gjson.GetBytes(got.rec.Body.Bytes(), "error.message").String())
+		}
+	}
 }

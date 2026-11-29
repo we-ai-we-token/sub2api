@@ -279,6 +279,7 @@ func TestRestoreOpenAIImagesRequestTimeoutUserError_MatchesPreMergeHandler(t *te
 			require.False(t, c.Writer.Written())
 
 			restored := svc.RestoreOpenAIImagesRequestTimeoutUserError(c, account, forwardErr)
+			require.True(t, IsOpenAIImagesRestoredRequestTimeout(restored))
 			var gotTyped *OpenAIImagesUpstreamError
 			require.ErrorAs(t, restored, &gotTyped)
 			require.Equal(t, wantTyped.StatusCode, gotTyped.StatusCode)
@@ -288,6 +289,52 @@ func TestRestoreOpenAIImagesRequestTimeoutUserError_MatchesPreMergeHandler(t *te
 			require.Len(t, upstream.requests, 1)
 			require.Equal(t, wantRec.Code, rec.Code)
 			require.Equal(t, wantRec.Body.String(), rec.Body.String(), "client response must be byte-identical to the pre-merge handler")
+		})
+	}
+}
+
+// 生产上约千分之二的生图 408 带 error.type=server_error（adobe 中转的 "Upstream temporarily
+// unavailable" / "temporary image reference failure" / "Image generation timed out"）。它们同样要
+// 「408 立刻原样返回」：写出的响应与合并前函数逐字节相同，并带上还原标记——handler 靠这个标记
+// 把它按用户侧错误收尾，而不是因为 type 属于「可重试」再往已写出的响应后面追加一帧错误。
+func TestRestoreOpenAIImagesRequestTimeoutUserError_ServerErrorTyped408IsRestored(t *testing.T) {
+	for _, upstreamBody := range []string{
+		`{"error":{"message":"Upstream temporarily unavailable, please retry","type":"server_error"}}`,
+		`{"error":{"message":"temporary image reference failure: fetch image https://static.example.test/a.png: context deadline exceeded","type":"server_error"}}`,
+		`{"error":{"message":"Image generation timed out","type":"server_error"}}`,
+		`{"error":{"message":"boom","code":"server_error"}}`,
+		`{"error":{"message":"An error occurred while processing your request."}}`,
+	} {
+		t.Run(upstreamBody, func(t *testing.T) {
+			account := newOpenAIImagesAPIKeyAccount()
+			account.Credentials["pool_mode"] = true
+			reqBody := []byte(`{"model":"gpt-image-1","prompt":"draw"}`)
+
+			wantCtx, wantRec := newOpenAIImagesTestContext(t, reqBody)
+			_, wantErr := newOpenAIImagesTestService(&httpUpstreamRecorder{}).handleOpenAIImagesErrorResponse(context.Background(), imagesRequestTimeoutForkResponse(upstreamBody), wantCtx, account)
+			var wantTyped *OpenAIImagesUpstreamError
+			require.ErrorAs(t, wantErr, &wantTyped)
+			require.True(t, IsRetryableOpenAIImagesUpstreamError(wantTyped), "premise: the handler would treat this typed error as retryable")
+			require.False(t, IsOpenAIImagesRestoredRequestTimeout(wantErr))
+
+			c, rec := newOpenAIImagesTestContext(t, reqBody)
+			upstream := &httpUpstreamRecorder{resp: imagesRequestTimeoutForkResponse(upstreamBody)}
+			svc := newOpenAIImagesTestService(upstream)
+			parsed, err := svc.ParseOpenAIImagesRequest(c, reqBody)
+			require.NoError(t, err)
+			_, forwardErr := svc.ForwardImages(context.Background(), c, account, reqBody, parsed, "")
+			restored := svc.RestoreOpenAIImagesRequestTimeoutUserError(c, account, forwardErr)
+
+			require.True(t, IsOpenAIImagesRestoredRequestTimeout(restored), "the handler needs the marker to end this as a user-side error")
+			var gotTyped *OpenAIImagesUpstreamError
+			require.ErrorAs(t, restored, &gotTyped)
+			require.Equal(t, wantTyped.ErrorType, gotTyped.ErrorType)
+			require.Equal(t, wantTyped.Code, gotTyped.Code)
+			require.Equal(t, wantTyped.Message, gotTyped.Message)
+			require.Len(t, upstream.requests, 1)
+			require.Equal(t, http.StatusRequestTimeout, rec.Code)
+			require.Equal(t, wantRec.Body.String(), rec.Body.String())
+			require.True(t, gjson.Valid(rec.Body.String()))
 		})
 	}
 }
@@ -319,11 +366,6 @@ func TestRestoreOpenAIImagesRequestTimeoutUserError_LeavesNonPlainCasesAlone(t *
 		{"credential_failure", apiKey(nil), &UpstreamFailoverError{StatusCode: http.StatusRequestTimeout, ResponseBody: overloaded, Stage: GatewayFailureStageAccountAuth}},
 		{"typed_reason", apiKey(nil), &UpstreamFailoverError{StatusCode: http.StatusRequestTimeout, ResponseBody: overloaded, Reason: openAIRequestBodyTooLargeReason}},
 		{"request_scoped_transient", apiKey(nil), &UpstreamFailoverError{StatusCode: http.StatusRequestTimeout, ResponseBody: overloaded, RequestScopedTransient: true}},
-		// 类型化后会被 handler 判成「可重试」的 408：接管会先写出响应、再被 handler 追加一帧错误，
-		// 所以原样交回上游的 failover（未写响应、干净换号）。
-		{"retryable_server_error_type", apiKey(nil), &UpstreamFailoverError{StatusCode: http.StatusRequestTimeout, ResponseBody: []byte(`{"error":{"type":"server_error","message":"boom"}}`)}},
-		{"retryable_server_error_code", apiKey(nil), &UpstreamFailoverError{StatusCode: http.StatusRequestTimeout, ResponseBody: []byte(`{"error":{"code":"server_error","message":"boom"}}`)}},
-		{"retryable_transient_processing_message", apiKey(nil), &UpstreamFailoverError{StatusCode: http.StatusRequestTimeout, ResponseBody: []byte(`{"error":{"message":"An error occurred while processing your request."}}`)}},
 		{"access_state_body", apiKey(nil), &UpstreamFailoverError{StatusCode: http.StatusRequestTimeout, ResponseBody: []byte(imagesRequestTimeoutForkAccessStateBody)}},
 		// v0.2.24 之前就按 body 判定换号的 408。
 		{"server_overloaded_body", apiKey(nil), &UpstreamFailoverError{StatusCode: http.StatusRequestTimeout, ResponseBody: []byte(`{"error":{"code":"server_is_overloaded","message":"Our servers are currently overloaded."}}`)}},
@@ -475,7 +517,7 @@ func TestRestoreOpenAIImagesRequestTimeoutUserError_AccountPolicyAgreesWithPreMe
 	}
 }
 
-// TestOpenAIImagesRequestTimeoutForkHooksPresent 钉住五处 hook。
+// TestOpenAIImagesRequestTimeoutForkHooksPresent 钉住六处 hook（四个二开出口 + handler 两行）。
 //
 // 为什么要读源码：四个二开出口的 hook 都是把上游的 shouldFailoverOpenAIUpstreamResponse 换成
 // 二开判定，handler 的 hook 是在 ForwardImages 返回值上套一层。合并冲突若取了上游那一行，编译和
@@ -500,6 +542,10 @@ func TestOpenAIImagesRequestTimeoutForkHooksPresent(t *testing.T) {
 		regexp.MustCompile(`h\.gatewayService\.RestoreOpenAIImagesRequestTimeoutUserError\(c, account, err\)`),
 		string(handlerSrc),
 		"handler/openai_images.go must restore the plain-408 failover from the upstream API-key exit")
+	require.Regexp(t,
+		regexp.MustCompile(`errors\.As\(err, &imageUpstreamErr\) && \(!service\.IsRetryableOpenAIImagesUpstreamError\(imageUpstreamErr\) \|\| service\.IsOpenAIImagesRestoredRequestTimeout\(err\)\)`),
+		string(handlerSrc),
+		"handler/openai_images.go must end a restored 408 as a user-side error even when its error.type is retryable")
 }
 
 func TestOpenAIImagesRequestTimeoutFork_RestoreNeedsContext(t *testing.T) {
