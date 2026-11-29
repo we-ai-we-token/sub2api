@@ -55,6 +55,9 @@ func imagesAsyncManaged(c *gin.Context) bool {
 	return flag
 }
 
+// ImagesAsyncManaged 供 handler 层判断「本次是异步生图任务对同步链路的重入」。
+func ImagesAsyncManaged(c *gin.Context) bool { return imagesAsyncManaged(c) }
+
 // groupSupportsImageReturnURLPlatform 与 admin 侧 groupSupportsImageReturnURL 同义，
 // 在网关侧再判一次：分组平台可能在开关打开之后才被改掉。
 func groupSupportsImageReturnURLPlatform(platform string) bool {

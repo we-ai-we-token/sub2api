@@ -7,6 +7,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
@@ -16,11 +17,17 @@ import (
 // 请求结束时（defer）由 finishImageGenerationRecord 统一落库，成功与失败都记一行。
 // 分段耗时不在这里采集：全部复用请求 context 上已有的 ops latency 埋点。
 type imageGenerationRecordState struct {
+	// startedAt：计时起点。优先取网关链上读请求体之前的时刻（middleware.WithGatewayIngressStart），
+	// 没有时（或异步生图任务重入时）退回 handler 入口。
 	startedAt time.Time
-	platform  string
-	endpoint  string
-	model     string
-	stream    bool
+	// preHandlerMs：计时起点到 handler 入口的耗时。上游 v0.2.24 起请求体由
+	// RejectConflictingRequestFields 在 handler 之前读完，这段就是客户端上传耗时；
+	// 并入 auth_ms，保持「auth_ms 巨大 = 客户上传慢」的既有口径。
+	preHandlerMs int64
+	platform     string
+	endpoint     string
+	model        string
+	stream       bool
 
 	apiKey *service.APIKey
 
@@ -47,13 +54,21 @@ func newImageGenerationRecordState(c *gin.Context, apiKey *service.APIKey, platf
 	if c != nil && c.Request != nil && c.Request.URL != nil && strings.Contains(c.Request.URL.Path, "/edits") {
 		endpoint = "edits"
 	}
+	var preHandlerMs int64
+	// 异步生图任务用 c.Copy() 重入同步 handler，Keys（含入口时刻）会被一并拷贝过来；异步行只计
+	// 后台执行这一段，不把提交请求的上传 / 审核 / 建任务耗时并进来（与合并前一致）。
+	if ingress, ok := middleware2.GatewayIngressStart(c); ok && ingress.Before(startedAt) && !service.ImagesAsyncManaged(c) {
+		preHandlerMs = startedAt.Sub(ingress).Milliseconds()
+		startedAt = ingress
+	}
 	return &imageGenerationRecordState{
-		startedAt: startedAt,
-		platform:  platform,
-		endpoint:  endpoint,
-		model:     model,
-		stream:    stream,
-		apiKey:    apiKey,
+		startedAt:    startedAt,
+		preHandlerMs: preHandlerMs,
+		platform:     platform,
+		endpoint:     endpoint,
+		model:        model,
+		stream:       stream,
+		apiKey:       apiKey,
 	}
 }
 
@@ -186,6 +201,11 @@ func buildImageGenerationRecordInput(c *gin.Context, st *imageGenerationRecordSt
 	}
 
 	input.AuthMs = getContextLatencyMs(c, service.OpsAuthLatencyMsKey)
+	if input.AuthMs != nil && st.preHandlerMs > 0 {
+		// 早退请求（打点之前就返回）的 auth_ms 仍保持 NULL，与原口径一致。
+		withUpload := *input.AuthMs + st.preHandlerMs
+		input.AuthMs = &withUpload
+	}
 	input.RoutingMs = getContextLatencyMs(c, service.OpsRoutingLatencyMsKey)
 	input.ImageSlotWaitMs = getContextLatencyMs(c, service.OpsImageSlotWaitMsKey)
 	input.UserSlotWaitMs = getContextLatencyMs(c, service.OpsUserSlotWaitMsKey)
