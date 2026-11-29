@@ -6,21 +6,23 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// 二开：网关链上「第一个可能读请求体的中间件」之前的时刻。
+// 二开：生图记录计时用的入口时刻。
 //
 // 上游 v0.2.24（2b67d1ede）新增的 RejectConflictingRequestFields 对所有分组在 handler 之前
-// 把请求体读完。生图 handler 第一行的 requestStart 因此落在「客户端上传完成之后」，二开生图
-// 记录的 auth_ms / total_ms 静默丢掉了上传耗时——而 auth_ms 正是判断「慢在客户上传」的那一列。
+// 把请求体读完——这一步原本是生图 handler 自己做的。handler 第一行的 requestStart 因此落在
+// 「客户端上传完成之后」，二开生图记录的 auth_ms / total_ms 静默丢掉了上传耗时，而 auth_ms
+// 正是判断「慢在客户上传」的那一列。
 //
-// 这里把计时锚点记在分组白名单准入之前：它紧跟 apiKeyAuth，是每条网关链上第一个可能读请求体
-// 的中间件。由 handler/image_generation_recorder.go 取用，别处不读这个值。
+// 这里把时刻记在 RejectConflictingRequestFields 之前（gateway.go 里包在它外面），由
+// handler/image_generation_recorder.go 取用，别处不读这个值。这样两列的口径回到合并前：
+// 「读请求体」这段时间在不在里面，和合并前一致——
+//   - 普通分组：合并前由 handler 读，在里面；现在由这个中间件读，仍在里面。
+//   - 开了模型白名单的分组：合并前请求体由白名单中间件先读，不在里面；白名单中间件排在
+//     这个时刻之前，现在仍不在里面。
 //
-// 与合并前口径的关系：
-//   - 没开模型白名单、也不是 composite 的分组（生图分组基本都是）：合并前请求体由 handler 自己读，
-//     auth_ms / total_ms 含上传；现在仍然含，只是多算了白名单准入、字段歧义扫描这几个中间件的
-//     处理时间（对 30MB 的请求体是几十毫秒量级）。
-//   - 开了模型白名单或 composite 的分组：合并前请求体就已经由这些中间件先读掉，上传耗时本来不在
-//     这两列里；现在统一算进来，所有分组口径一致。
+// 与合并前仍有的差别：多算了这个中间件扫描请求体和它后面两个中间件的处理时间（30MB 的请求体
+// 是几十毫秒量级）；composite 分组合并前由合成路由中间件先读、不在里面，现在在里面（生产没有
+// composite 分组）。
 const gatewayIngressStartKey = "fork_gateway_ingress_start"
 
 // WithGatewayIngressStart 包一层 next：先记下当前时刻（同一请求只记第一次），再执行 next。

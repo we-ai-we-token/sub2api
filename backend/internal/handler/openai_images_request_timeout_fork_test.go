@@ -179,12 +179,17 @@ func TestOpenAIImagesRequestTimeoutFork_OtherStatusesKeepFailingOver(t *testing.
 }
 
 // 生产上约千分之二的生图 408 带 error.type=server_error（adobe 中转的 "Upstream temporarily
-// unavailable" 等）。handler 把这种类型判成「可重试」，但 408 的要求是立刻原样返回：只打一次上游、
-// 不换号、客户端拿到 408 和上游文案，响应体只写一次（合并前这类请求的 408 JSON 后面还拼着一段
-// 多余的 SSE 错误帧；直接跟上游新流程走的话则会换号、最后变成 502）。
-func TestOpenAIImagesRequestTimeoutFork_ServerErrorTyped408ReturnsUpstream408Once(t *testing.T) {
+// unavailable" 等）。合并前客户端收到的是：状态码 408，响应体是上游错误的 JSON，后面紧跟
+// handler 追加的一帧 `event: error`（handler 把这种类型判成可重试，但响应已经写出，不换号）。
+//
+// 下面的期望响应体是在合并前的代码（backup/release-before-v0.2.26）上实际跑出来的，逐字节照抄。
+// 生图链路的既有行为不存在「多余」一说：不要「清理」这段尾巴，也不要让它跟着上游的新流程去
+// 换号、变成 502。
+func TestOpenAIImagesRequestTimeoutFork_ServerErrorTyped408MatchesPreMergeBytes(t *testing.T) {
+	const preMergeTail = "event: error\ndata: {\"error\":{\"message\":\"Upstream request failed\",\"type\":\"upstream_error\"}}\n\n"
 	for _, upstreamBody := range []string{
 		`{"error":{"message":"Upstream temporarily unavailable, please retry","type":"server_error"}}`,
+		`{"error":{"message":"temporary image reference failure: fetch image https://static.example.test/a.png: context deadline exceeded","type":"server_error"}}`,
 		`{"error":{"message":"Image generation timed out","type":"server_error"}}`,
 	} {
 		for _, accountCount := range []int{1, 3} {
@@ -192,10 +197,7 @@ func TestOpenAIImagesRequestTimeoutFork_ServerErrorTyped408ReturnsUpstream408Onc
 
 			require.Len(t, got.calls, 1, upstreamBody)
 			require.Equal(t, http.StatusRequestTimeout, got.rec.Code, got.rec.Body.String())
-			require.True(t, gjson.ValidBytes(got.rec.Body.Bytes()), "the response must be written exactly once: %s", got.rec.Body.String())
-			require.NotContains(t, got.rec.Body.String(), "event: error")
-			require.Equal(t, "server_error", gjson.GetBytes(got.rec.Body.Bytes(), "error.type").String())
-			require.Equal(t, gjson.Get(upstreamBody, "error.message").String(), gjson.GetBytes(got.rec.Body.Bytes(), "error.message").String())
+			require.Equal(t, upstreamBody+preMergeTail, got.rec.Body.String())
 		}
 	}
 }

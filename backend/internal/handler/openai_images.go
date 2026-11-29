@@ -316,8 +316,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 				)
 			} else {
 				var imageUpstreamErr *service.OpenAIImagesUpstreamError
-				// 二开：被还原的上游 408 一律按用户侧错误收尾（哪怕 error.type 是 server_error），见 service/openai_images_request_timeout_fork.go
-				if errors.As(err, &imageUpstreamErr) && (!service.IsRetryableOpenAIImagesUpstreamError(imageUpstreamErr) || service.IsOpenAIImagesRestoredRequestTimeout(err)) {
+				if errors.As(err, &imageUpstreamErr) && !service.IsRetryableOpenAIImagesUpstreamError(imageUpstreamErr) {
 					h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, requestModel, false, result), true, nil)
 					h.recordOpenAIImagesSafetyRefusal(c, apiKey, account, clientRequestModel, parsed.Prompt, imageUpstreamErr)
 					reqLog.Warn("openai.images.upstream_user_error",
@@ -465,6 +464,8 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 					)
 				}
 				h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, requestModel, false, result), false, nil, err)
+				// 二开：codex images 流式出口的上游安全拒绝只补一次风控留证，这条分支其余行为不变（见 service/openai_images_safety_refusal_fork.go）
+				h.recordOpenAIImagesSafetyRefusal(c, apiKey, account, clientRequestModel, parsed.Prompt, service.OpenAIImagesStreamSafetyRefusalFromContext(c))
 				upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
 				wroteFallback := false
 				if !upstreamErrorAlreadyCommunicated {

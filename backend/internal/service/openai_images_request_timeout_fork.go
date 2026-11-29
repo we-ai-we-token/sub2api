@@ -2,7 +2,6 @@ package service
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 
@@ -112,27 +111,23 @@ func isOpenAIImagesAPIKeyPlainRequestTimeoutFailover(account *Account, failoverE
 
 // RestoreOpenAIImagesRequestTimeoutUserError 由 Images handler 在 ForwardImages 返回后调用。
 //
-// err 是 API Key 出口因纯 408 返回的 failover 时，按合并前 handleOpenAIImagesErrorResponse
-// 对这类响应的处理把上游错误写回客户端，并返回 *OpenAIImagesUpstreamError——handler 随后走的
-// 就是合并前那条「用户侧错误」分支（不换号、调度上报为成功、account_switches 不动）。
-// 其余任何情况原样返回 err。
+// err 是 API Key 出口因纯 408 返回的 failover 时，做合并前 handleOpenAIImagesErrorResponse 对
+// 这个响应做的事，并返回它当时返回的那个 *OpenAIImagesUpstreamError；handler 拿到的输入与合并前
+// 相同，后面怎么走也就与合并前相同。其余任何情况原样返回 err。
 //
-// 写回的三步与 handleOpenAIImagesErrorResponse 同序：错误透传规则 → 自定义错误码未列该状态码
-// 时屏蔽成 500 → 上游真实的状态码与 type / message / code / param。ops 上游错误明细与错误体
-// 日志也按合并前补齐。账号侧的副作用（handleOpenAIAccountUpstreamError）上游的 failover 出口
-// 已经执行过，这里不再重复。
+// 原则：生图链路的既有行为逐字节保持，这里不做任何「顺手改进」。具体包括：
+//   - 写回的三步与合并前同序：错误透传规则 → 自定义错误码未列该状态码时屏蔽成 500 → 上游真实的
+//     状态码与 type / message / code / param；ops 上游错误事件、错误体日志按合并前的样子补齐。
+//   - 上游 error.type 为 server_error 的 408（生产上 adobe 中转的 "Upstream temporarily
+//     unavailable" / "temporary image reference failure" / "Image generation timed out"，约占
+//     生图 408 的千分之二）：合并前 handler 把这种类型化错误判成可重试，因为响应已经写出而不
+//     换号，改为在 408 JSON 后面再追加一帧 `event: error`。客户端一直收到的就是这个响应体，
+//     照旧，不要「清理」。
+//   - stream=true 的请求若在排队等槽位时已被 SSE ping 提交了响应头，JSON 写不出去；合并前
+//     照样返回类型化错误（写没写成不看），这里也一样。
 //
-// 返回值包了一层 openAIImagesRestoredRequestTimeoutError（errors.As 仍能取到里面的
-// *OpenAIImagesUpstreamError）。原因：上游有一部分 408 的 error.type 是 server_error（生产上
-// adobe 中转的 "Upstream temporarily unavailable" / "temporary image reference failure" /
-// "Image generation timed out"，约占生图 408 的千分之二），handler 把这种类型化错误判成
-// 「可重试」、走换号分支——合并前因为响应已经写出，它不换号，而是在 408 JSON 后面再追加一帧
-// SSE 错误（响应体被写了两次）。客户端要的是「408 立刻原样返回」，所以被还原的 408 一律让
-// handler 按用户侧错误收尾：状态码和 JSON 与合并前相同，只是不再有后面那段多余的 SSE 文本。
-// handler 用 IsOpenAIImagesRestoredRequestTimeout 认这个标记。
-//
-// 一个边角：stream=true 的请求在排队等槽位时可能已被 SSE ping 按 200 提交了响应头，JSON 写不
-// 出去。合并前这种情况客户端只看到 ping 之后 EOF；这里补一帧流内 error，不把错误吞掉。
+// 账号侧的副作用（handleOpenAIAccountUpstreamError）上游的 failover 出口已经执行过，这里不再
+// 重复；对没有给 408 配显式策略的账号它本来就不改任何状态。
 func (s *OpenAIGatewayService) RestoreOpenAIImagesRequestTimeoutUserError(c *gin.Context, account *Account, err error) error {
 	var failoverErr *UpstreamFailoverError
 	if err == nil || c == nil || !errors.As(err, &failoverErr) {
@@ -143,32 +138,6 @@ func (s *OpenAIGatewayService) RestoreOpenAIImagesRequestTimeoutUserError(c *gin
 	}
 
 	body := failoverErr.ResponseBody
-	upstreamRequestID := ""
-	if failoverErr.ResponseHeaders != nil {
-		upstreamRequestID = strings.TrimSpace(failoverErr.ResponseHeaders.Get("x-request-id"))
-	}
-	var upErr *OpenAIImagesUpstreamError
-	if status, errType, errMsg, matched := applyErrorPassthroughRule(
-		c,
-		account.Platform,
-		failoverErr.StatusCode,
-		body,
-		http.StatusBadGateway,
-		"upstream_error",
-		"Upstream request failed",
-	); matched {
-		upErr = &OpenAIImagesUpstreamError{StatusCode: status, ErrorType: errType, Message: errMsg, UpstreamRequestID: upstreamRequestID}
-	} else if !account.ShouldHandleErrorCode(failoverErr.StatusCode) {
-		upErr = &OpenAIImagesUpstreamError{
-			StatusCode:        http.StatusInternalServerError,
-			ErrorType:         "upstream_error",
-			Message:           "Upstream gateway error",
-			UpstreamRequestID: upstreamRequestID,
-		}
-	} else {
-		upErr = openAIImagesUpstreamErrorFromHTTP(failoverErr.StatusCode, failoverErr.ResponseHeaders, body)
-	}
-
 	upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(body)))
 	upstreamDetail := ""
 	if s != nil && s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
@@ -177,6 +146,9 @@ func (s *OpenAIGatewayService) RestoreOpenAIImagesRequestTimeoutUserError(c *gin
 			maxBytes = 2048
 		}
 		upstreamDetail = truncateString(string(body), maxBytes)
+	}
+	setOpsUpstreamError(c, failoverErr.StatusCode, upstreamMsg, upstreamDetail)
+	if s != nil && s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
 		logger.LegacyPrintf("service.openai_gateway",
 			"OpenAI images upstream error %d (account=%d platform=%s type=%s): %s",
 			failoverErr.StatusCode,
@@ -186,68 +158,76 @@ func (s *OpenAIGatewayService) RestoreOpenAIImagesRequestTimeoutUserError(c *gin
 			truncateForLog(body, s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes),
 		)
 	}
-	setOpsUpstreamError(c, failoverErr.StatusCode, upstreamMsg, upstreamDetail)
-	restoreOpenAIImagesRequestTimeoutOpsEvent(c, account, failoverErr.StatusCode, upstreamDetail)
 
-	if !writeOpenAIImagesUpstreamErrorResponse(c, upErr) {
-		writeOpenAIImagesRequestTimeoutStreamError(c, upErr)
+	// 错误透传规则命中：合并前在这里直接写回，不追加 ops 上游错误事件。
+	if status, errType, errMsg, matched := applyErrorPassthroughRule(
+		c,
+		account.Platform,
+		failoverErr.StatusCode,
+		body,
+		http.StatusBadGateway,
+		"upstream_error",
+		"Upstream request failed",
+	); matched {
+		upstreamRequestID := restoreOpenAIImagesRequestTimeoutOpsEvent(c, account, failoverErr, upstreamDetail, false)
+		upErr := &OpenAIImagesUpstreamError{StatusCode: status, ErrorType: errType, Message: errMsg, UpstreamRequestID: upstreamRequestID}
+		writeOpenAIImagesUpstreamErrorResponse(c, upErr)
+		return upErr
 	}
-	return &openAIImagesRestoredRequestTimeoutError{upstream: upErr}
+
+	upstreamRequestID := restoreOpenAIImagesRequestTimeoutOpsEvent(c, account, failoverErr, upstreamDetail, true)
+	var upErr *OpenAIImagesUpstreamError
+	if !account.ShouldHandleErrorCode(failoverErr.StatusCode) {
+		upErr = &OpenAIImagesUpstreamError{
+			StatusCode:        http.StatusInternalServerError,
+			ErrorType:         "upstream_error",
+			Message:           "Upstream gateway error",
+			UpstreamRequestID: upstreamRequestID,
+		}
+	} else {
+		upErr = openAIImagesUpstreamErrorFromHTTP(failoverErr.StatusCode, failoverErr.ResponseHeaders, body)
+		upErr.UpstreamRequestID = upstreamRequestID
+	}
+	writeOpenAIImagesUpstreamErrorResponse(c, upErr)
+	return upErr
 }
 
-// openAIImagesRestoredRequestTimeoutError 标记「这是被还原成用户侧错误的纯 408，响应已经写出」。
-type openAIImagesRestoredRequestTimeoutError struct {
-	upstream *OpenAIImagesUpstreamError
-}
-
-func (e *openAIImagesRestoredRequestTimeoutError) Error() string { return e.upstream.Error() }
-
-func (e *openAIImagesRestoredRequestTimeoutError) Unwrap() error { return e.upstream }
-
-// IsOpenAIImagesRestoredRequestTimeout 供 Images handler 判断 err 是不是
-// RestoreOpenAIImagesRequestTimeoutUserError 还原出来的 408：是的话一律按用户侧错误收尾，
-// 不看它的 error.type 是否属于「可重试」。
-func IsOpenAIImagesRestoredRequestTimeout(err error) bool {
-	var restored *openAIImagesRestoredRequestTimeoutError
-	return errors.As(err, &restored)
-}
-
-// writeOpenAIImagesRequestTimeoutStreamError 在响应头已经按 SSE 提交、JSON 错误体写不出去时，
-// 把错误写成一帧 event: error（载荷与生图流式出口的流内错误同形）。
-func writeOpenAIImagesRequestTimeoutStreamError(c *gin.Context, upErr *OpenAIImagesUpstreamError) {
-	if c == nil || c.Writer == nil || upErr == nil || !c.Writer.Written() {
-		return
+// restoreOpenAIImagesRequestTimeoutOpsEvent 把上游 failover 出口刚追加的那条 ops 上游错误事件
+// 改回合并前的样子，并返回上游的 x-request-id（failover 错误本身不带响应头，这是唯一还留着它
+// 的地方；合并前的类型化错误带着它）。
+//
+// keep=true：Kind 是 "http_error"（这次请求并没有换号）、带上游错误体 Detail、不带
+// UpstreamURL——与 handleOpenAIImagesErrorResponse 追加的事件字段一致。keep=false：合并前这个
+// 分支（错误透传规则命中）不追加事件，把它拿掉。
+func restoreOpenAIImagesRequestTimeoutOpsEvent(c *gin.Context, account *Account, failoverErr *UpstreamFailoverError, upstreamDetail string, keep bool) string {
+	upstreamRequestID := ""
+	if failoverErr != nil && failoverErr.ResponseHeaders != nil {
+		upstreamRequestID = strings.TrimSpace(failoverErr.ResponseHeaders.Get("x-request-id"))
 	}
-	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.Writer.Header().Get("Content-Type"))), "text/event-stream") {
-		return
-	}
-	if _, err := fmt.Fprintf(c.Writer, "event: error\ndata: %s\n\n", buildOpenAIImagesStreamErrorBodyFromUpstream(upErr)); err != nil {
-		return
-	}
-	c.Writer.Flush()
-}
-
-// restoreOpenAIImagesRequestTimeoutOpsEvent 把上游 failover 出口刚追加的那条 ops 上游错误事件改回
-// 合并前的样子：Kind 从 "failover" 改回 "http_error"（这次请求并没有换号），并补上 Detail
-// （上游出口追加的事件不带错误体，而 ops 错误日志的 upstream_error_detail 取自最后一条事件）。
-func restoreOpenAIImagesRequestTimeoutOpsEvent(c *gin.Context, account *Account, statusCode int, upstreamDetail string) {
-	if c == nil || account == nil {
-		return
+	if c == nil || account == nil || failoverErr == nil {
+		return upstreamRequestID
 	}
 	v, ok := c.Get(OpsUpstreamErrorsKey)
 	if !ok {
-		return
+		return upstreamRequestID
 	}
 	events, ok := v.([]*OpsUpstreamErrorEvent)
 	if !ok || len(events) == 0 {
-		return
+		return upstreamRequestID
 	}
 	last := events[len(events)-1]
-	if last == nil || last.Kind != "failover" || last.AccountID != account.ID || last.UpstreamStatusCode != statusCode {
-		return
+	if last == nil || last.Kind != "failover" || last.AccountID != account.ID || last.UpstreamStatusCode != failoverErr.StatusCode {
+		return upstreamRequestID
+	}
+	if upstreamRequestID == "" {
+		upstreamRequestID = strings.TrimSpace(last.UpstreamRequestID)
+	}
+	if !keep {
+		c.Set(OpsUpstreamErrorsKey, events[:len(events)-1])
+		return upstreamRequestID
 	}
 	last.Kind = "http_error"
-	if last.Detail == "" {
-		last.Detail = strings.TrimSpace(upstreamDetail)
-	}
+	last.Detail = strings.TrimSpace(upstreamDetail)
+	last.UpstreamURL = ""
+	return upstreamRequestID
 }

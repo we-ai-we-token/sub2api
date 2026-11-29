@@ -2258,7 +2258,6 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuthStreaming(
 		if resp.StatusCode >= 400 {
 			respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 			_ = resp.Body.Close()
-			respBody = s.redactAgentIdentitySensitiveBody(upstreamCtx, account, respBody)
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 			upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 			upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
@@ -2303,12 +2302,13 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuthStreaming(
 			// 通用错误出口用共享抽取器取 code，不认扁平体的顶层 code；先提升成 error.code，
 			// 客户端才拿得到 unsupported_parameter 这类码（见 openai_images_error_code_fork.go）。
 			resp.Body = io.NopCloser(bytes.NewReader(openAIImagesPromoteFlatErrorCode(respBody)))
-			// 排队等槽位时的 SSE ping 可能已经按 200 提交了响应头，之后 Status() 不再反映通用出口写的状态码。
+			// 二开：响应与返回值照旧，只在 context 上记一笔「上游安全拒绝」供 handler 留证
+			// （见 openai_images_safety_refusal_fork.go）。排队等槽位时的 SSE ping 可能已经按 200
+			// 提交了响应头，所以先记下调用通用出口之前的状态。
 			headersCommittedBefore := c.Writer.Written()
 			result, genericErr := s.handleErrorResponse(upstreamCtx, resp, c, account, reqBody)
-			// 通用出口返回无类型 error；上游安全拒绝要换成类型化错误，handler 才会留证
-			// （见 openai_images_safety_refusal_fork.go）。
-			return result, openAIImagesCodexStreamSafetyRefusalError(c, account, headersCommittedBefore, resp.StatusCode, resp.Header, respBody, genericErr)
+			markOpenAIImagesCodexStreamSafetyRefusal(c, account, headersCommittedBefore, resp.StatusCode, resp.Header, s.redactAgentIdentitySensitiveBody(upstreamCtx, account, respBody), genericErr)
+			return result, genericErr
 		}
 		defer func() { _ = resp.Body.Close() }()
 

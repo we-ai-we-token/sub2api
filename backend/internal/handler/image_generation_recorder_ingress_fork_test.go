@@ -103,7 +103,7 @@ func (b *slowUploadBody) Close() error { return nil }
 
 // 端到端走一遍真实的中间件顺序（白名单准入 → 字段歧义拒绝 → handler）。
 //
-// 两条断言都不依赖耗时上限，负载高的 CI 机器上也不会抖：
+// 断言都不依赖耗时上限，负载高的 CI 机器上也不会抖：
 //   - 「请求体在 handler 开始计时之前就被读过了」是一个先后关系（这就是上游读体前移带来的口径
 //     变化，也说明不加锚点时上传耗时必然落在计时区间之外）；
 //   - 加上锚点后 auth_ms / total_ms 不小于上传耗时，是下界。
@@ -111,10 +111,10 @@ func TestImageGenerationRecord_UploadTimeSurvivesBodyReadingMiddleware(t *testin
 	gin.SetMode(gin.TestMode)
 	const uploadDelay = 120 * time.Millisecond
 
-	run := func(allowlist gin.HandlerFunc) (authMs, totalMs int64, bodyReadBeforeHandler bool) {
+	run := func(rejectConflicting gin.HandlerFunc) (authMs, totalMs int64, bodyReadBeforeHandler bool) {
 		upload := &slowUploadBody{r: strings.NewReader(`{"model":"gpt-image-2","prompt":"a cat"}`), delay: uploadDelay}
 		router := gin.New()
-		router.Use(allowlist, middleware2.RejectConflictingRequestFields())
+		router.Use(middleware2.GroupModelAllowlist(), rejectConflicting)
 		router.POST("/v1/images/edits", func(c *gin.Context) {
 			requestStart := time.Now() // 与三个生图 handler 的第一行相同
 			bodyReadBeforeHandler = !upload.firstRead.IsZero() && upload.firstRead.Before(requestStart)
@@ -135,13 +135,45 @@ func TestImageGenerationRecord_UploadTimeSurvivesBodyReadingMiddleware(t *testin
 		return authMs, totalMs, bodyReadBeforeHandler
 	}
 
-	_, _, readBefore := run(middleware2.GroupModelAllowlist())
+	_, _, readBefore := run(middleware2.RejectConflictingRequestFields())
 	require.True(t, readBefore, "premise: RejectConflictingRequestFields reads the body before the handler starts timing")
 
-	authMs, totalMs, readBefore := run(middleware2.WithGatewayIngressStart(middleware2.GroupModelAllowlist()))
+	authMs, totalMs, readBefore := run(middleware2.WithGatewayIngressStart(middleware2.RejectConflictingRequestFields()))
 	require.True(t, readBefore)
 	require.GreaterOrEqual(t, authMs, uploadDelay.Milliseconds())
 	require.GreaterOrEqual(t, totalMs, uploadDelay.Milliseconds())
+}
+
+// 开了模型白名单的分组，合并前请求体就由白名单中间件先读，上传耗时本来不在 auth_ms / total_ms
+// 里。时刻记在白名单之后，这一点保持不变：请求体被读的时刻早于记下的入口时刻。
+func TestImageGenerationRecord_AllowlistGroupsKeepUploadOutsideLikeBefore(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	upload := &slowUploadBody{r: strings.NewReader(`{"model":"gpt-image-2","prompt":"a cat"}`), delay: 30 * time.Millisecond}
+	var readBeforeStamp, stamped bool
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{ID: 1, Group: &service.Group{
+			ID:             1,
+			ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"gpt-image-2"}},
+		}})
+		c.Next()
+	})
+	router.Use(middleware2.GroupModelAllowlist(), middleware2.WithGatewayIngressStart(middleware2.RejectConflictingRequestFields()))
+	router.POST("/v1/images/edits", func(c *gin.Context) {
+		ingress, ok := middleware2.GatewayIngressStart(c)
+		stamped = ok
+		readBeforeStamp = ok && !upload.firstRead.IsZero() && upload.firstRead.Before(ingress)
+		c.Status(http.StatusNoContent)
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/edits", nil)
+	req.Body = upload
+	req.ContentLength = -1
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
+	require.True(t, stamped)
+	require.True(t, readBeforeStamp, "the allowlist middleware reads the upload before the stamp, so it stays outside auth_ms / total_ms as before the merge")
 }
 
 // 异步生图任务（/v1/images/*/async）用 c.Copy() 重入同步 handler，入口时刻会随 Keys 一起被拷贝。

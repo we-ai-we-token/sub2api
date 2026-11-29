@@ -58,12 +58,12 @@ func RegisterGatewayRoutes(
 
 	// 分组级模型白名单准入：在 apiKeyAuth 之后、compositeTarget 之前，
 	// 保证校验发生在合成路由改写与调度之前，且只看客户端书写的模型名。
-	groupModelAllowlist := middleware.WithGatewayIngressStart(middleware.GroupModelAllowlist()) // 二开：在任何中间件读请求体之前记下时刻，生图记录的 auth_ms / total_ms 以它为起点，见 gateway_ingress_start_fork.go
+	groupModelAllowlist := middleware.GroupModelAllowlist()
 
 	// 请求体字段歧义拒绝：同名字段重复且取值不一致（如两个不同的 model）时，
 	// 计费读到的值和实际转发的值会分叉。对所有分组生效，紧跟在白名单准入之后、
 	// 合成路由改写之前，白名单的拒绝响应保持不变。
-	rejectConflictingFields := middleware.RejectConflictingRequestFields()
+	rejectConflictingFields := middleware.WithGatewayIngressStart(middleware.RejectConflictingRequestFields()) // 二开：这个中间件接走了原本由 handler 做的读请求体；在它之前记下时刻，生图记录的 auth_ms / total_ms 以此为起点，见 gateway_ingress_start_fork.go
 
 	isOpenAIResponsesCompatibleGatewayPlatform := func(c *gin.Context) bool {
 		// openai、grok 与多协议 API Key 供应商经 OpenAI 网关转发（平台清单）。
