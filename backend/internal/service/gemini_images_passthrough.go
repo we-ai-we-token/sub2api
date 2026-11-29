@@ -108,7 +108,7 @@ func (s *OpenAIGatewayService) ForwardGeminiImagesPassthrough(
 	if forwardContentType != "" {
 		upstreamReq.Header.Set("Content-Type", forwardContentType)
 	}
-	account.ApplyHeaderOverrides(upstreamReq.Header)
+	account.ApplyHeaderOverrides(upstreamReq.Context(), upstreamReq.Header)
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {

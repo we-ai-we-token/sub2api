@@ -3,7 +3,7 @@ import { isLocalRuleModerationRow } from '../riskControlAuditSource'
 
 describe('isLocalRuleModerationRow', () => {
   it('treats local block actions as not API-audited', () => {
-    for (const action of ['cyber_policy', 'keyword_block', 'hash_block']) {
+    for (const action of ['cyber_policy', 'image_safety', 'keyword_block', 'hash_block']) {
       expect(isLocalRuleModerationRow({ action, highest_category: '' })).toBe(true)
     }
   })
