@@ -293,7 +293,9 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 					accountReleaseFunc()
 				}
 			}()
-			return h.gatewayService.ForwardImages(requestCtx, c, account, body, parsed, channelMapping.MappedModel)
+			result, err := h.gatewayService.ForwardImages(requestCtx, c, account, body, parsed, channelMapping.MappedModel)
+			// 二开：API Key 出口因纯 408 返回的 failover 还原成合并前的用户侧错误（不换号、原样回 408），见 service/openai_images_request_timeout_fork.go
+			return result, h.gatewayService.RestoreOpenAIImagesRequestTimeoutUserError(c, account, err)
 		}()
 		forwardDurationMs := time.Since(forwardStart).Milliseconds()
 		upstreamLatencyMs, _ := getContextInt64(c, service.OpsUpstreamLatencyMsKey)

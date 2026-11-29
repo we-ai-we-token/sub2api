@@ -487,7 +487,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuthResponses(
 		}
 		upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 		upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
-		if s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody) {
+		if s.shouldFailoverOpenAIImagesUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody) { // 二开：纯 408 不换号，见 openai_images_request_timeout_fork.go
 			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 				ProxyID:            opsUpstreamProxyID(account),
 				ProxyName:          opsUpstreamProxyName(account),

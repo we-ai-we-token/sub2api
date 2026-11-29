@@ -42,7 +42,8 @@ func IsGeminiImagesPassthroughModel(model string) bool {
 // 前提：上游支持 OpenAI Images 协议；真·Google AI Studio 原生接口不适用，
 // 因此账号必须显式配置 base_url。
 // 错误契约与 forwardOpenAIImagesAPIKey 一致：
-//   - *UpstreamFailoverError：可切号（429/5xx/账号缺配置）；
+//   - *UpstreamFailoverError：可切号（401/402/403/405/429/529/5xx/账号缺配置）；上游 v0.2.24 新纳入
+//     failover 的 408 在这里仍按用户侧错误原样透传（shouldFailoverOpenAIImagesUpstreamResponse）；
 //   - *OpenAIImagesUpstreamError：用户侧上游错误，响应已原样写回客户端；
 //   - 其他 error：未写响应，由 handler 兜底 502。
 func (s *OpenAIGatewayService) ForwardGeminiImagesPassthrough(
@@ -136,7 +137,7 @@ func (s *OpenAIGatewayService) ForwardGeminiImagesPassthrough(
 		respBody := s.readUpstreamErrorBody(resp)
 		_ = resp.Body.Close()
 		upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
-		if s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody) {
+		if s.shouldFailoverOpenAIImagesUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody) { // 纯 408 不换号，见 openai_images_request_timeout_fork.go
 			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 				Platform:           account.Platform,
 				AccountID:          account.ID,
