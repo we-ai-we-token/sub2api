@@ -200,6 +200,10 @@ func (h *OpenAIGatewayHandler) GeminiImages(c *gin.Context) {
 			}
 			return
 		}
+		// 上游 v0.2.27「排除账户」：配置了排除账户时内容审核推迟到选号之后，由这一行补做（与 /v1/images 同口径）；未配置时为空操作。
+		if rejectSelectedAccountIfModerated(c, account.ID, nil, h.openAISecurityAuditError) {
+			return
+		}
 
 		sessionHash := ensureOpenAIPoolModeSessionHash("", account)
 		setOpsSelectedAccount(c, account.ID, account.Platform)
