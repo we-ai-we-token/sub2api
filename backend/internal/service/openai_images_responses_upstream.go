@@ -471,6 +471,9 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuthResponses(
 		respBody := s.readUpstreamErrorBody(resp)
 		_ = resp.Body.Close()
 		respBody = s.redactAgentIdentitySensitiveBody(upstreamCtx, account, respBody)
+		if openAIImagesDirectLegacyResponsesFallback(direct, upstreamModel, resp.StatusCode) { // 二开：非 2.6 直调 404/405 保持合并前同号回退 Responses，见 openai_images_direct_fallback_fork.go
+			return s.forwardOpenAIImagesOAuth(withOpenAIImagesForceResponses(ctx), c, account, parsed, channelMappedModel)
+		}
 		endpointUnavailable := resp.StatusCode == http.StatusMethodNotAllowed ||
 			(resp.StatusCode == http.StatusNotFound && !isOpenAICompatibleModelNotFoundBody(respBody))
 		if direct && parsed.IsEdits() && !isOpenAIImagesForceUnifiedGenerations(ctx) && endpointUnavailable {
