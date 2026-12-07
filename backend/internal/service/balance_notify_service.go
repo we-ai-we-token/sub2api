@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"html"
 	"log/slog"
@@ -79,6 +81,17 @@ func resolveBalanceThreshold(threshold float64, thresholdType string, totalRecha
 // detections of the same crossing (the legacy snapshot path may replay a stale oldBalance
 // across several requests); anything past the cooldown is a genuine new cycle.
 func (s *BalanceNotifyService) CheckBalanceAfterDeduction(ctx context.Context, user *User, oldBalance, cost float64) {
+	s.CheckBalanceAfterDeductionWithKey(ctx, user, oldBalance, cost, "")
+}
+
+// CheckBalanceAfterDeductionWithKey is CheckBalanceAfterDeduction with the
+// committed deduction identity. The identity scopes the delivery dedup key, so
+// a later deduction that crosses the threshold again alerts even on the same
+// UTC day, while a replay of the same deduction stays deduplicated.
+//
+// 二开口径：去重仍走上面的迟滞周期（alerted 标记 + 15 分钟冷却，ReminderKey = cycleID），
+// 同日「充值后再跌破」照样重新提醒；deductionKey 只进日志，不参与去重。
+func (s *BalanceNotifyService) CheckBalanceAfterDeductionWithKey(ctx context.Context, user *User, oldBalance, cost float64, deductionKey string) {
 	if !s.canNotifyBalance(user) {
 		return
 	}
@@ -100,7 +113,7 @@ func (s *BalanceNotifyService) CheckBalanceAfterDeduction(ctx context.Context, u
 	}
 	cycleID := time.Now().UTC().Format(time.RFC3339Nano)
 	s.markBalanceLowAlerted(ctx, user.ID, cycleID)
-	s.dispatchBalanceLowEmail(ctx, user, newBalance, effectiveThreshold, rechargeURL, cycleID)
+	s.dispatchBalanceLowEmail(ctx, user, newBalance, effectiveThreshold, rechargeURL, cycleID, deductionKey)
 }
 
 // balanceLowAlertedKeyPrefix stores the per-user "already alerted in this low-balance
@@ -144,6 +157,31 @@ func (s *BalanceNotifyService) markBalanceLowAlerted(ctx context.Context, userID
 	}
 }
 
+// balanceNotifyDeductionKey identifies one committed deduction. The billing
+// request ID alone can repeat across API keys, so the key ID keeps them apart.
+func balanceNotifyDeductionKey(apiKeyID int64, requestID string) string {
+	requestID = strings.TrimSpace(requestID)
+	if requestID == "" {
+		return ""
+	}
+	return strconv.FormatInt(apiKeyID, 10) + ":" + requestID
+}
+
+// balanceLowReminderKey scopes the balance-low delivery dedup. A deduction key
+// gives every newly committed crossing its own stable reminder key; callers
+// without one keep the historical per-UTC-day behavior.
+//
+// 二开不用它当 ReminderKey：投递去重按迟滞周期（cycleID）对齐，见
+// CheckBalanceAfterDeductionWithKey。保留它只为上游用例 balance_notify_dedup_test.go。
+func balanceLowReminderKey(deductionKey string) string { //nolint:unused // 只被带 unit tag 的上游用例引用，lint 不带该 tag
+	deductionKey = strings.TrimSpace(deductionKey)
+	if deductionKey == "" {
+		return time.Now().UTC().Format("2006-01-02")
+	}
+	sum := sha256.Sum256([]byte(deductionKey))
+	return "deduction:" + hex.EncodeToString(sum[:])
+}
+
 // canNotifyBalance checks nil guards and user-level toggle.
 func (s *BalanceNotifyService) canNotifyBalance(user *User) bool {
 	if user == nil || s.emailService == nil || s.settingRepo == nil {
@@ -182,11 +220,12 @@ func crossedDownward(oldV, newV, threshold float64) bool {
 // cycleID identifies the current low-balance cycle; it is used as the template-email
 // delivery ReminderKey so per-recipient dedupe aligns with the hysteresis cycle rather
 // than the calendar day (a same-day recharge-then-drop starts a new cycle and re-alerts).
-func (s *BalanceNotifyService) dispatchBalanceLowEmail(ctx context.Context, user *User, newBalance, threshold float64, rechargeURL, cycleID string) {
+// deductionKey (upstream's per-deduction identity) is only logged, never used for dedup.
+func (s *BalanceNotifyService) dispatchBalanceLowEmail(ctx context.Context, user *User, newBalance, threshold float64, rechargeURL, cycleID, deductionKey string) {
 	siteName := s.getSiteName(ctx)
 	recipients := s.collectBalanceNotifyRecipients(user)
 	slog.Info("CheckBalanceAfterDeduction: sending notification",
-		"user_id", user.ID, "recipients", recipients, "new_balance", newBalance, "threshold", threshold, "cycle_id", cycleID)
+		"user_id", user.ID, "recipients", recipients, "new_balance", newBalance, "threshold", threshold, "cycle_id", cycleID, "deduction_key", deductionKey)
 	s.sendBalanceLowEmails(ctx, recipients, user.ID, user.Username, user.Email, newBalance, threshold, siteName, rechargeURL, cycleID)
 }
 

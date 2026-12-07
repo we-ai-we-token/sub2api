@@ -34,5 +34,5 @@ func (s *GeminiMessagesCompatService) SelectGeminiAPIKeyAccountForImages(
 		}
 		return nil, ErrNoAvailableAccounts
 	}
-	return s.hydrateSelectedAccount(ctx, selected)
+	return s.schedulerSnapshot.hydrateSelectedAccount(ctx, groupID, selected)
 }
