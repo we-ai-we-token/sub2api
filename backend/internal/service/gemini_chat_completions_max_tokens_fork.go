@@ -17,6 +17,7 @@ import (
 //     那是给 OpenAI 上游用的）。取值优先级与共用转换一致：max_completion_tokens 只要出现就以它为准，
 //     ≤0 视为没给。
 //  2. 标记本次请求可以在流式响应里转发上游的 SSE 保活注释（见 gemini_chat_completions_keepalive_fork.go）。
+//  3. 生图模型打「响应保持合并前字节」标记（见 gemini_chat_completions_image_legacy_fork.go）。
 //
 // 生图模型两条都不做，保持原有行为逐字节不变（缺省 8192 + 下限；上游注释照旧丢弃），
 // 并撤销上游 v0.2.27 在共用转换里新加的 thinking budget 抬高（见 geminiChatCompatLegacyImageMaxTokens）。
@@ -29,12 +30,14 @@ func geminiChatCompatApplyForkRequestPolicy(c *gin.Context, account *Account, re
 		if c != nil {
 			c.Set(geminiChatCompatKeepaliveContextKey, false)
 		}
+		markGeminiChatCompatLegacyImageResponse(c, true)
 		anthropicReq.MaxTokens = geminiChatCompatLegacyImageMaxTokens(responsesReq, anthropicReq.MaxTokens)
 		return
 	}
 	if c != nil {
 		c.Set(geminiChatCompatKeepaliveContextKey, true)
 	}
+	markGeminiChatCompatLegacyImageResponse(c, false)
 	limit := req.MaxTokens
 	if req.MaxCompletionTokens != nil {
 		limit = req.MaxCompletionTokens

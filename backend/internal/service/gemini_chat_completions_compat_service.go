@@ -52,6 +52,7 @@ func (s *GeminiMessagesCompatService) ForwardAsChatCompletions(
 		}
 	}
 
+	geminiChatCompatLegacyImageWebSearch(c, account, &ccReq) // 二开：生图模型的搜索工具保持合并前口径，见 gemini_chat_completions_image_legacy_fork.go
 	responsesReq, err := chatCompletionsToResponses(s.cfg, &ccReq)
 	if err != nil {
 		return nil, s.writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -285,7 +286,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 			return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadGateway, "upstream_error", "Failed to read upstream stream")
 		}
 		collectedBytes, _ := json.Marshal(collected)
-		responsesResp, usageObj2, err := geminiResponseToResponses(collected, originalModel, collectedBytes, usageObj)
+		responsesResp, usageObj2, err := geminiResponseToResponsesForkChat(c, opts, collected, originalModel, collectedBytes, usageObj) // 二开：生图 chat 保持合并前响应，见 gemini_chat_completions_image_legacy_fork.go
 		if err != nil {
 			return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
 		}
@@ -506,7 +507,7 @@ func (s *GeminiMessagesCompatService) handleOpenAINonStreamingResponseFromGemini
 		return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
 	}
 
-	responsesResp, usage, err := geminiResponseToResponses(geminiResp, originalModel, respBody, nil)
+	responsesResp, usage, err := geminiResponseToResponsesForkChat(c, opts, geminiResp, originalModel, respBody, nil) // 二开：生图 chat 保持合并前响应，见 gemini_chat_completions_image_legacy_fork.go
 	if err != nil {
 		return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
 	}
@@ -887,7 +888,7 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 		}
 	}
 
-	groundingInfo := grounding.Build()
+	groundingInfo := geminiChatCompatForkStreamGrounding(c, opts, grounding.Build()) // 二开：生图 chat 不输出 grounding，见 gemini_chat_completions_image_legacy_fork.go
 	if groundingInfo != nil {
 		if annotations := geminiGroundingToResponsesAnnotations(groundingInfo, seenText.seen.String()); len(annotations) > 0 {
 			if emitResponsesEvents(anthState.AppendTextAnnotations(annotations)) {
