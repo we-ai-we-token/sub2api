@@ -1188,7 +1188,7 @@ type GatewayConfig struct {
 	ImageStreamKeepaliveInterval int `mapstructure:"image_stream_keepalive_interval"`
 	// ImageNonstreamKeepaliveInterval: 图片非流式 JSON keepalive 间隔（秒），0表示禁用
 	ImageNonstreamKeepaliveInterval int `mapstructure:"image_nonstream_keepalive_interval"`
-	// GeminiChatKeepaliveEnabled（二开）: gemini 平台 /v1/chat/completions 流式响应是否在上游每行 SSE 注释时
+	// GeminiChatKeepaliveEnabled（二开）: gemini 平台 /v1/chat/completions 与 /v1/responses 流式响应是否在上游每行 SSE 注释时
 	// 给客户端写一个保活注释帧，默认开启；独立于 StreamKeepaliveInterval，生图模型不受影响。
 	GeminiChatKeepaliveEnabled bool `mapstructure:"gemini_chat_keepalive_enabled"`
 	// MaxLineSize: 上游 SSE 单行最大字节数（0使用默认值）

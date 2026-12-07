@@ -10,7 +10,8 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// 二开：gemini 平台 /v1/chat/completions 流式响应的保活。
+// 二开：gemini 平台 /v1/chat/completions 与 /v1/responses 流式响应的保活（两者共用
+// handleOpenAIStreamingResponseFromGemini，保活在那里接入）。
 //
 // gemini-go 在模型思考期间每 15 秒发一行 SSE 注释（": keepalive"），原生 /v1beta 会原样转发；
 // 但 OpenAI 格式的流式转换只处理 "data:" 行，注释被丢弃，Gemini 4 难题可能思考 5 分钟以上，
@@ -23,7 +24,8 @@ import (
 //   - 节奏跟随上游（gemini-go 15 秒一行），上游每来一行注释写一帧；
 //     独立开关 gateway.gemini_chat_keepalive_enabled（env GATEWAY_GEMINI_CHAT_KEEPALIVE_ENABLED，默认 true），
 //     不看 gateway.stream_keepalive_interval（那个还管 OpenAI / Antigravity 等链路的保活，两者互不影响）。
-//   - 只在 geminiChatCompatApplyForkRequestPolicy 标记过的请求上生效（生图模型不标记，保持原样）。
+//   - 只在 geminiChatCompatApplyForkRequestPolicy / geminiResponsesCompatApplyForkRequestPolicy
+//     标记过的请求上生效（生图模型不标记，保持原样）。
 //   - 写失败只记一个标记、不再写，不改原有的断开与计费判定：客户端断开会取消请求 ctx，
 //     下一次读上游时走原来的错误处理。
 //   - 读上游出错时的残行不处理（与原生 /v1beta 的处理一致）。
