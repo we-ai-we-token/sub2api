@@ -339,6 +339,9 @@ func parseOpenAIImagesJSONRequest(body []byte, req *OpenAIImagesRequest) error {
 			}
 		}
 	}
+	if req.IsEdits() { // 二开：edits 的图片字段解析保持合并前口径，见 openai_images_edits_parse_fork.go
+		return parseOpenAIImagesJSONEditsLegacy(body, req)
+	}
 	hasExplicitImagesField := false
 	if images := gjson.GetBytes(body, "images"); images.Exists() && images.Type != gjson.Null {
 		hasExplicitImagesField = true
