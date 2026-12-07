@@ -346,6 +346,8 @@ func TestGPTImage26UnifiedGenerationsWithImageInputs(t *testing.T) {
 
 				c, _ := newOpenAIImagesTestContext(t, body)
 				c.Request.Header.Set("Content-Type", contentType)
+				// 二开按 Group.ImageUseResponsesAPI 分流 OAuth 生图，裸 context 会落到二开 codex images 端点链路。
+				c.Set("api_key", &APIKey{Group: &Group{ImageUseResponsesAPI: true}})
 				upstream := &httpUpstreamRecorder{resp: openAIImagesJSONResponse()}
 				svc := newOpenAIImagesTestService(upstream)
 
@@ -412,6 +414,8 @@ func TestGPTImage26EditsFallsForwardToUnifiedGenerationsWhenEditsUnavailable(t *
 			body := []byte(`{"model":"gpt-image-2.6-flare","prompt":"edit","complexity":"low","images":[{"image_url":"data:image/png;base64,AA=="}],"markup":{"image_url":"data:image/png;base64,bWFya3Vw"}}`)
 			c, _ := newOpenAIImagesTestContext(t, body)
 			c.Request.URL.Path = openAIImagesEditsEndpoint
+			// 二开按 Group.ImageUseResponsesAPI 分流 OAuth 生图，裸 context 会落到二开 codex images 端点链路。
+			c.Set("api_key", &APIKey{Group: &Group{ImageUseResponsesAPI: true}})
 			svc := newOpenAIImagesTestService(upstream)
 			parsed, err := svc.ParseOpenAIImagesRequest(c, body)
 			require.NoError(t, err)
@@ -437,6 +441,8 @@ func TestGPTImage26EditsFallsForwardToUnifiedGenerationsWhenEditsUnavailable(t *
 		body := []byte(`{"model":"gpt-image-2.6-flare","prompt":"edit","images":[{"image_url":"data:image/png;base64,AA=="}]}`)
 		c, _ := newOpenAIImagesTestContext(t, body)
 		c.Request.URL.Path = openAIImagesEditsEndpoint
+		// 二开按 Group.ImageUseResponsesAPI 分流 OAuth 生图，裸 context 会落到二开 codex images 端点链路。
+		c.Set("api_key", &APIKey{Group: &Group{ImageUseResponsesAPI: true}})
 		svc := newOpenAIImagesTestService(upstream)
 		parsed, err := svc.ParseOpenAIImagesRequest(c, body)
 		require.NoError(t, err)
