@@ -18,9 +18,10 @@ import (
 //     ≤0 视为没给。
 //  2. 标记本次请求可以在流式响应里转发上游的 SSE 保活注释（见 gemini_chat_completions_keepalive_fork.go）。
 //
-// 生图模型两条都不做，保持原有行为逐字节不变（缺省 8192 + 下限；上游注释照旧丢弃）。
+// 生图模型两条都不做，保持原有行为逐字节不变（缺省 8192 + 下限；上游注释照旧丢弃），
+// 并撤销上游 v0.2.27 在共用转换里新加的 thinking budget 抬高（见 geminiChatCompatLegacyImageMaxTokens）。
 // 判定看三个名字：渠道映射前客户端发的名字、渠道映射后的名字、账号映射后的名字。
-func geminiChatCompatApplyForkRequestPolicy(c *gin.Context, account *Account, req *apicompat.ChatCompletionsRequest, anthropicReq *apicompat.AnthropicRequest) {
+func geminiChatCompatApplyForkRequestPolicy(c *gin.Context, account *Account, req *apicompat.ChatCompletionsRequest, responsesReq *apicompat.ResponsesRequest, anthropicReq *apicompat.AnthropicRequest) {
 	if req == nil || anthropicReq == nil {
 		return
 	}
@@ -28,6 +29,7 @@ func geminiChatCompatApplyForkRequestPolicy(c *gin.Context, account *Account, re
 		if c != nil {
 			c.Set(geminiChatCompatKeepaliveContextKey, false)
 		}
+		anthropicReq.MaxTokens = geminiChatCompatLegacyImageMaxTokens(responsesReq, anthropicReq.MaxTokens)
 		return
 	}
 	if c != nil {
@@ -44,6 +46,30 @@ func geminiChatCompatApplyForkRequestPolicy(c *gin.Context, account *Account, re
 	// convertClaudeGenerationConfig 只在 max_tokens > 0 时写 maxOutputTokens。
 	anthropicReq.MaxTokens = 0
 }
+
+// geminiChatCompatLegacyImageMaxTokens 给生图模型还原 v0.2.27 之前共用转换算出的 max_tokens：
+// Responses 的 max_output_tokens（转 Responses 时已套 gateway.min_output_tokens 下限）> 0 就用它，否则缺省 8192。
+//
+// 上游 v0.2.27（e40a84eda）在共用的 ResponsesToAnthropicRequest 末尾加了 ensureMaxTokensAboveThinkingBudget：
+// thinking 开启且 max_tokens ≤ budget 时把 max_tokens 抬到 budget+1000。chat/completions 带 low 以外的
+// reasoning_effort 都会开 thinking，生图模型的 maxOutputTokens 因此从 8192 或客户端值变成 5096（medium）/
+// 11240（high、none、minimal）/ 33768（xhigh、max），违反生图链路逐字节不变的约定，这里改回去。
+// 上游的抬高只改 max_tokens，thinking 等其它字段与合并前相同，不用动。
+//
+// 缺省 8192 与共用转换里的那行一致，由 apicompat 的 TestResponsesToAnthropicRequestKeepsSharedDefaultMaxTokens 钉住；
+// 上游哪天改了缺省值，那条用例先红，再回来决定生图要不要跟。responsesReq 为 nil（只有测试会这样调）时不动。
+func geminiChatCompatLegacyImageMaxTokens(responsesReq *apicompat.ResponsesRequest, current int) int {
+	if responsesReq == nil {
+		return current
+	}
+	if responsesReq.MaxOutputTokens != nil && *responsesReq.MaxOutputTokens > 0 {
+		return *responsesReq.MaxOutputTokens
+	}
+	return geminiChatCompatLegacyDefaultMaxTokens
+}
+
+// geminiChatCompatLegacyDefaultMaxTokens 是共用 ResponsesToAnthropicRequest 在客户端没给上限时写的缺省值。
+const geminiChatCompatLegacyDefaultMaxTokens = 8192
 
 // geminiChatCompatImageModelRequest 判断请求是否落在生图模型上，任一名字命中即算：
 //   - model：渠道映射后的名字（handler 用 ReplaceModelInBody 改过请求体）；

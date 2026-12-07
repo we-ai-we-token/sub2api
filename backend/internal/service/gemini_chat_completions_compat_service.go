@@ -61,7 +61,7 @@ func (s *GeminiMessagesCompatService) ForwardAsChatCompletions(
 		return nil, s.writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 	}
 	anthropicReq.Stream = clientStream
-	geminiChatCompatApplyForkRequestPolicy(c, account, &ccReq, anthropicReq)
+	geminiChatCompatApplyForkRequestPolicy(c, account, &ccReq, responsesReq, anthropicReq)
 
 	claudeBody, err := json.Marshal(anthropicReq)
 	if err != nil {

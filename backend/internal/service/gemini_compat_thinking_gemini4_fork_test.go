@@ -389,12 +389,12 @@ func TestGeminiChatCompatForkRequestPolicy_ResetsKeepaliveMarkPerAttempt(t *test
 	require.NoError(t, json.Unmarshal([]byte(body), &ccReq))
 
 	textReq := &apicompat.AnthropicRequest{MaxTokens: 8192}
-	geminiChatCompatApplyForkRequestPolicy(c, textAccount, &ccReq, textReq)
+	geminiChatCompatApplyForkRequestPolicy(c, textAccount, &ccReq, nil, textReq)
 	require.True(t, c.GetBool(geminiChatCompatKeepaliveContextKey))
 	require.Zero(t, textReq.MaxTokens)
 
 	imageReq := &apicompat.AnthropicRequest{MaxTokens: 8192}
-	geminiChatCompatApplyForkRequestPolicy(c, imageAccount, &ccReq, imageReq)
+	geminiChatCompatApplyForkRequestPolicy(c, imageAccount, &ccReq, nil, imageReq)
 	require.False(t, c.GetBool(geminiChatCompatKeepaliveContextKey))
 	require.Equal(t, 8192, imageReq.MaxTokens)
 }

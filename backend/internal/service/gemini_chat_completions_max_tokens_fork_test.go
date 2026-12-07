@@ -150,6 +150,81 @@ func TestGeminiChatCompatMaxTokens_ImageModelsKeepLegacyLimit(t *testing.T) {
 	}
 }
 
+// 上游 v0.2.27（e40a84eda）在共用的 ResponsesToAnthropicRequest 里按 thinking budget 抬高 max_tokens
+// （budget+1000）。生图模型带 reasoning_effort 时也要保持合并前的 maxOutputTokens：缺省 8192、128 下限、
+// 客户端值原样。期望值是在合并前的提交上实跑出来的，手写钉死。
+func TestGeminiChatCompatMaxTokens_ImageModelsIgnoreThinkingBudgetRaise(t *testing.T) {
+	tests := []struct {
+		name   string
+		effort string
+		extra  string
+		want   int64
+	}{
+		{name: "high default", effort: "high", want: 8192},
+		{name: "xhigh default", effort: "xhigh", want: 8192},
+		{name: "max default", effort: "max", want: 8192},
+		{name: "none default", effort: "none", want: 8192},
+		{name: "minimal default", effort: "minimal", want: 8192},
+		{name: "medium default", effort: "medium", want: 8192},
+		{name: "low default", effort: "low", want: 8192},
+		{name: "medium below budget", effort: "medium", extra: `,"max_tokens":1000`, want: 1000},
+		{name: "medium at budget", effort: "medium", extra: `,"max_tokens":4096`, want: 4096},
+		{name: "high floor kept", effort: "high", extra: `,"max_tokens":50`, want: 128},
+		{name: "high below budget", effort: "high", extra: `,"max_tokens":10240`, want: 10240},
+		{name: "high max_completion_tokens", effort: "high", extra: `,"max_completion_tokens":3000`, want: 3000},
+		{name: "high max_completion_tokens zero", effort: "high", extra: `,"max_tokens":1000,"max_completion_tokens":0`, want: 8192},
+		{name: "xhigh below budget", effort: "xhigh", extra: `,"max_tokens":20000`, want: 20000},
+		{name: "xhigh above budget", effort: "xhigh", extra: `,"max_tokens":40000`, want: 40000},
+	}
+	for accountName, newAccount := range forkGeminiChatAccounts() {
+		for _, model := range []string{"gemini-3-pro-image-preview", "gemini-3.1-flash-image-preview"} {
+			for _, tt := range tests {
+				for _, stream := range []bool{false, true} {
+					name := accountName + "/" + model + "/" + tt.name
+					if stream {
+						name += "/stream"
+					}
+					t.Run(name, func(t *testing.T) {
+						body := `{"model":"` + model + `","reasoning_effort":"` + tt.effort + `","messages":[{"role":"user","content":"draw a cat"}]` + tt.extra
+						if stream {
+							body += `,"stream":true`
+						}
+						body += `}`
+						sent, prefix, _, _ := forkGeminiChatSend(t, nil, newAccount(), body)
+						require.Equal(t, tt.want, gjson.GetBytes(sent, prefix+"generationConfig.maxOutputTokens").Int(), string(sent))
+					})
+				}
+			}
+		}
+	}
+
+	// 经账号映射 / 渠道映射才落到生图模型的请求同样还原。
+	t.Run("alias mapped to image", func(t *testing.T) {
+		account := geminiCompatThinkingTestAccount()
+		account.Credentials["model_mapping"] = map[string]any{"banana-pro": "gemini-3-pro-image-preview"}
+		body := `{"model":"banana-pro","reasoning_effort":"xhigh","messages":[{"role":"user","content":"draw a cat"}]}`
+		sent, _, _, _ := forkGeminiChatSend(t, nil, account, body)
+		require.Equal(t, int64(8192), gjson.GetBytes(sent, "generationConfig.maxOutputTokens").Int(), string(sent))
+	})
+	t.Run("channel mapped image", func(t *testing.T) {
+		gin.SetMode(gin.TestMode)
+		upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`)),
+		}}}
+		svc := &GeminiMessagesCompatService{httpUpstream: upstream, cfg: &config.Config{}}
+		body := `{"model":"nano-banana-pro-preview","reasoning_effort":"high","messages":[{"role":"user","content":"draw a cat"}]}`
+		c, recorder := newAntigravityCompatContext(http.MethodPost, "/v1/chat/completions", []byte(body))
+		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), ctxkey.Model, "gemini-3-pro-image-preview"))
+		_, err := svc.ForwardAsChatCompletions(context.Background(), c, geminiCompatThinkingTestAccount(), []byte(body))
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		require.Len(t, upstream.requestBodies, 1)
+		require.Equal(t, int64(8192), gjson.GetBytes(upstream.requestBodies[0], "generationConfig.maxOutputTokens").Int(), string(upstream.requestBodies[0]))
+	})
+}
+
 // 渠道映射把生图模型名改成不带 image 字样的上游名时（handler 先 ReplaceModelInBody），
 // 仍按渠道映射前客户端发的名字认作生图：保持缺省 8192，流里不写保活帧。
 func TestGeminiChatCompatMaxTokens_ChannelMappedImageModelKeepsLegacy(t *testing.T) {
