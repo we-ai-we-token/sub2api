@@ -1178,6 +1178,9 @@ type GatewayConfig struct {
 	ImageStreamKeepaliveInterval int `mapstructure:"image_stream_keepalive_interval"`
 	// ImageNonstreamKeepaliveInterval: 图片非流式 JSON keepalive 间隔（秒），0表示禁用
 	ImageNonstreamKeepaliveInterval int `mapstructure:"image_nonstream_keepalive_interval"`
+	// GeminiChatKeepaliveEnabled（二开）: gemini 平台 /v1/chat/completions 流式响应是否在上游每行 SSE 注释时
+	// 给客户端写一个保活注释帧，默认开启；独立于 StreamKeepaliveInterval，生图模型不受影响。
+	GeminiChatKeepaliveEnabled bool `mapstructure:"gemini_chat_keepalive_enabled"`
 	// MaxLineSize: 上游 SSE 单行最大字节数（0使用默认值）
 	MaxLineSize      int   `mapstructure:"max_line_size"`
 	SSEQueueMaxBytes int64 `mapstructure:"sse_queue_max_bytes"`
@@ -2669,6 +2672,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.image_stream_data_interval_timeout", 900)
 	viper.SetDefault("gateway.image_stream_keepalive_interval", 10)
 	viper.SetDefault("gateway.image_nonstream_keepalive_interval", 0)
+	viper.SetDefault("gateway.gemini_chat_keepalive_enabled", true)
 	viper.SetDefault("gateway.max_line_size", 500*1024*1024)
 	viper.SetDefault("gateway.sse_queue_max_bytes", int64(8*1024*1024))
 	viper.SetDefault("gateway.sse_event_max_bytes", int64(0))

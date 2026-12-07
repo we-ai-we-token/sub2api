@@ -61,6 +61,7 @@ func (s *GeminiMessagesCompatService) ForwardAsChatCompletions(
 		return nil, s.writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 	}
 	anthropicReq.Stream = clientStream
+	geminiChatCompatApplyForkRequestPolicy(c, account, &ccReq, anthropicReq)
 
 	claudeBody, err := json.Marshal(anthropicReq)
 	if err != nil {
@@ -105,7 +106,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 		return nil, s.writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", ImageGenerationPermissionMessage())
 	}
 	geminiReq = ensureGeminiFunctionCallThoughtSignatures(geminiReq)
-	geminiReq = applyGeminiCompatThinkingConfig(geminiReq, claudeBody, mappedModel, clientStream)
+	geminiReq = applyGeminiPlatformCompatThinkingConfig(geminiReq, claudeBody, mappedModel, clientStream)
 	geminiReq = applyGeminiChatResponseFormat(geminiReq, responseFormat, mappedModel)
 
 	proxyURL := ""
@@ -211,7 +212,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 		c.Header("x-request-id", requestID)
 	}
 
-	reasoningEffort := extractGeminiReasoningEffortFromBody(geminiReq)
+	reasoningEffort := extractGeminiPlatformReasoningEffort(account, geminiReq, mappedModel)
 
 	if resp.StatusCode >= 400 {
 		respBody := s.readUpstreamErrorBody(resp)
@@ -636,6 +637,7 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 	}
 
 	reader := newBoundedSSELineReader(resp.Body, s.cfg)
+	keepalive := newGeminiChatKeepaliveRelay(c, s.cfg, flusher)
 	for {
 		line, err := reader.ReadLineString()
 		if len(line) > 0 {
@@ -791,6 +793,8 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 						}
 					}
 				}
+			} else {
+				keepalive.observe(trimmed, err)
 			}
 		}
 
