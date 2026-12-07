@@ -89,6 +89,9 @@ func (s *GeminiMessagesCompatService) ForwardAsResponses(
 		return nil, s.writeGeminiResponsesError(c, http.StatusBadRequest, "invalid_request_error", "", "", err.Error())
 	}
 	anthropicReq.Stream = clientStream
+	if geminiResponsesCompatApplyForkRequestPolicy(c, account, &responsesReq, anthropicReq) {
+		return nil, s.writeGeminiResponsesError(c, http.StatusBadRequest, "invalid_request_error", "", "model", geminiResponsesCompatImageModelMessage)
+	}
 
 	claudeBody, err := json.Marshal(anthropicReq)
 	if err != nil {
