@@ -36,6 +36,7 @@ func openAIImagesSchedulerSessionHash(c *gin.Context, body []byte) string {
 // POST /v1/images/generations
 // POST /v1/images/edits
 func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
+	service.MarkOpenAIImagesLegacyRetryAfter(c) // 二开：本请求的 Retry-After 按合并前口径下发，见 service/openai_images_retry_after_fork.go
 	streamStarted := false
 	defer h.recoverResponsesPanic(c, &streamStarted)
 

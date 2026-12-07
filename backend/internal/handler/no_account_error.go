@@ -159,7 +159,7 @@ func classifyNoAccountErrorFromGin(
 		ctx = c.Request.Context()
 	}
 	classification := classifyNoAccountError(ctx, diag, apiKey, routingModel, displayModel, platform)
-	classification.applyRetryAfter(c)
+	applyNoAccountRetryAfter(c, classification) // 二开：生图请求不带 Retry-After（合并前行为），见 openai_images_retry_after_fork.go
 	if classification.ModelNotFound {
 		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
 	}

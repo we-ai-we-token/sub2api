@@ -3703,7 +3703,7 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 		h.handleStreamingAwareError(c, failoverErr.ClientStatusCode, "invalid_request_error", failoverErr.ClientMessage, streamStarted)
 		return
 	}
-	applyRateLimitRetryAfter(c, failoverErr, h.cfg)
+	applyOpenAIFailoverRetryAfter(c, failoverErr, h.cfg) // 二开：生图请求保持合并前的 Retry-After，见 openai_images_retry_after_fork.go
 	if failoverErr.IsOpenAIRequestBodyTooLarge() {
 		// An operator-configured passthrough rule wins over the built-in body
 		// limit mapping below. Failover on 413 exists because different

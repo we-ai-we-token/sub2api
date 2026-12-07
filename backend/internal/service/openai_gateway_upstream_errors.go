@@ -756,7 +756,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		return nil, &UpstreamFailoverError{
 			StatusCode:             resp.StatusCode,
 			ResponseBody:           body,
-			ResponseHeaders:        resp.Header.Clone(),
+			ResponseHeaders:        openAIErrorResponseFailoverHeaders(c, resp.Header), // 二开：生图请求取合并前的 nil，见 openai_images_retry_after_fork.go
 			RetryableOnSameAccount: false,
 		}
 	}
@@ -813,7 +813,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 
 	// Explicit upstream rate limits are the only status where the provider's
 	// own cooldown hint is safe to forward (see UpstreamRateLimitRetryAfterSeconds).
-	SetUpstreamRateLimitRetryAfter(c, resp.StatusCode, resp.Header, body, s.cfg)
+	setOpenAIErrorResponseRetryAfter(c, resp.StatusCode, resp.Header, body, s.cfg) // 二开：生图请求不写（合并前行为），见 openai_images_retry_after_fork.go
 
 	c.JSON(statusCode, gin.H{
 		"error": gin.H{

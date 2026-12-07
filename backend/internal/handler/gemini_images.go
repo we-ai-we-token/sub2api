@@ -22,6 +22,7 @@ import (
 // 请求原样透传到账号 base_url 指向的 OpenAI 兼容上游（仅 AI Studio API Key 账号）。
 // 编排结构对齐 handleGrokMedia；v1 仅支持非流式。
 func (h *OpenAIGatewayHandler) GeminiImages(c *gin.Context) {
+	service.MarkOpenAIImagesLegacyRetryAfter(c) // 本请求的 Retry-After 按合并前口径下发，见 service/openai_images_retry_after_fork.go
 	streamStarted := false
 	defer h.recoverResponsesPanic(c, &streamStarted)
 
