@@ -2666,7 +2666,7 @@ func (s *RateLimitService) HandleUpstreamModelNotFound(ctx context.Context, acco
 	if shouldSkipCodexPlanGatedImageModelCooldown(ctx, reason, requestedModel, modelKey) {
 		return true
 	}
-	if account.IsPoolMode() && !account.IsCustomErrorCodesEnabled() {
+	if account.IsPoolMode() && !account.IsCustomErrorCodesEnabled() && !openAIImagesKeepPoolModeModelNotFoundCooldown(ctx) { // 二开：/v1/images 保持合并前的模型冷却，见 openai_images_pool_mode_model_cooldown_fork.go
 		// Pool mode only skips the default cooldown. A temporary-unschedulable
 		// rule the admin configured explicitly still applies, matching the
 		// pool-mode branch of HandleUpstreamError.
