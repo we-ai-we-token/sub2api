@@ -31,7 +31,10 @@
 		}
 	}
 
-	encode {
+	@compressible {
+		not path /v1beta/models/* /v1/images/* /images/generations /images/edits /antigravity/v1beta/models/*
+	}
+	encode @compressible {
 		zstd
 		gzip 6
 		minimum_length 256
