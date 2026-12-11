@@ -36,6 +36,7 @@ export interface ModelPlazaImageTiers {
   price_1k: number | null
   price_2k: number | null
   price_4k: number | null
+  price_8k?: number | null
   price_low: number | null
   price_medium: number | null
   price_high: number | null

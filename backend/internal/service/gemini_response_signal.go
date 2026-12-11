@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"fmt"
 	"net/http"
+	"runtime"
 	"strings"
+	"unsafe"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -48,11 +50,23 @@ const (
 )
 
 // geminiSignalProbeKeys 是三类信号各自必然出现的字段名；事件不含任何一个即可跳过 JSON 解析。
-var geminiSignalProbeKeys = [][]byte{[]byte(`"error"`), []byte(`"promptFeedback"`), []byte(`"finishReason"`)}
+var (
+	geminiSignalProbeKeys       = [][]byte{[]byte(`"error"`), []byte(`"promptFeedback"`), []byte(`"finishReason"`)}
+	geminiSignalProbeKeyStrings = []string{`"error"`, `"promptFeedback"`, `"finishReason"`}
+)
 
 func geminiPayloadMayCarrySignal(payload []byte) bool {
 	for _, key := range geminiSignalProbeKeys {
 		if bytes.Contains(payload, key) {
+			return true
+		}
+	}
+	return false
+}
+
+func geminiPayloadStringMayCarrySignal(payload string) bool {
+	for _, key := range geminiSignalProbeKeyStrings {
+		if strings.Contains(payload, key) {
 			return true
 		}
 	}
@@ -68,11 +82,23 @@ func detectGeminiResponseSignal(payload []byte) (geminiResponseSignal, bool) {
 	if len(payload) == 0 || !geminiPayloadMayCarrySignal(payload) || !gjson.ValidBytes(payload) {
 		return geminiResponseSignal{}, false
 	}
-	if inner := gjson.GetBytes(payload, "response"); inner.Exists() && inner.IsObject() {
-		payload = []byte(inner.Raw)
+	payloadView := unsafe.String(unsafe.SliceData(payload), len(payload))
+	defer runtime.KeepAlive(payload)
+	return detectGeminiResponseSignalFromString(payloadView)
+}
+
+// detectGeminiResponseSignalFromString 在已验证为合法 JSON 的视图字符串上零拷贝检测带内信号，
+// 返回的 geminiResponseSignal 所有字符串字段均经 strings.Clone 或 fmt.Sprintf 脱离 payloadView 底层缓冲。
+func detectGeminiResponseSignalFromString(payloadView string) (geminiResponseSignal, bool) {
+	payloadView = strings.TrimSpace(payloadView)
+	if len(payloadView) == 0 || !geminiPayloadStringMayCarrySignal(payloadView) {
+		return geminiResponseSignal{}, false
+	}
+	if inner := gjson.Get(payloadView, "response"); inner.Exists() && inner.IsObject() {
+		payloadView = inner.Raw
 	}
 
-	if errObj := gjson.GetBytes(payload, "error"); errObj.Exists() && errObj.IsObject() {
+	if errObj := gjson.Get(payloadView, "error"); errObj.Exists() && errObj.IsObject() {
 		googleStatus := strings.ToUpper(strings.TrimSpace(errObj.Get("status").String()))
 		status := int(errObj.Get("code").Int())
 		if status < 400 || status > 599 {
@@ -81,24 +107,29 @@ func detectGeminiResponseSignal(payload []byte) (geminiResponseSignal, bool) {
 		message := strings.TrimSpace(errObj.Get("message").String())
 		if message == "" {
 			message = "Gemini upstream returned an error event"
+		} else {
+			message = strings.Clone(message)
 		}
 		reason := googleStatus
 		if reason == "" {
 			reason = "UPSTREAM_ERROR"
+		} else {
+			reason = strings.Clone(reason)
 		}
 		return geminiResponseSignal{
 			Kind:    geminiSignalError,
 			Reason:  reason,
 			Message: message,
 			Status:  status,
-			Detail:  truncateString(string(payload), 2048),
+			Detail:  strings.Clone(truncateString(payloadView, 2048)),
 		}, true
 	}
 
-	blockReason := strings.ToUpper(strings.TrimSpace(gjson.GetBytes(payload, "promptFeedback.blockReason").String()))
+	blockReason := strings.ToUpper(strings.TrimSpace(gjson.Get(payloadView, "promptFeedback.blockReason").String()))
 	switch blockReason {
 	case "", "BLOCKED_REASON_UNSPECIFIED":
 	default:
+		blockReason = strings.Clone(blockReason)
 		return geminiResponseSignal{
 			Kind:    geminiSignalPromptBlocked,
 			Reason:  blockReason,
@@ -107,11 +138,12 @@ func detectGeminiResponseSignal(payload []byte) (geminiResponseSignal, bool) {
 		}, true
 	}
 
-	candidate := geminiPrimaryCandidate(payload)
+	candidate := geminiPrimaryCandidate(payloadView)
 	finishReason := strings.ToUpper(strings.TrimSpace(candidate.Get("finishReason").String()))
 	if !isGeminiContentFilterFinishReason(finishReason) {
 		return geminiResponseSignal{}, false
 	}
+	finishReason = strings.Clone(finishReason)
 	detail := strings.TrimSpace(candidate.Get("finishMessage").String())
 	if detail == "" {
 		detail = geminiFinishReasonText(finishReason)
@@ -126,8 +158,9 @@ func detectGeminiResponseSignal(payload []byte) (geminiResponseSignal, bool) {
 }
 
 // geminiPrimaryCandidate 返回首候选：index 缺省或为 0 的候选。多候选流里其它 index 的候选不参与判定。
-func geminiPrimaryCandidate(payload []byte) gjson.Result {
-	candidates := gjson.GetBytes(payload, "candidates")
+// 调用方须保证返回的 gjson.Result 不逃逸 payloadView 的生命周期。
+func geminiPrimaryCandidate(payloadView string) gjson.Result {
+	candidates := gjson.Get(payloadView, "candidates")
 	if !candidates.IsArray() {
 		return gjson.Result{}
 	}
@@ -148,13 +181,16 @@ func detectGeminiResponseSignalInBody(body []byte) (geminiResponseSignal, bool) 
 	if len(body) == 0 || !geminiPayloadMayCarrySignal(body) || !gjson.ValidBytes(body) {
 		return geminiResponseSignal{}, false
 	}
-	parsed := gjson.ParseBytes(body)
+	bodyView := unsafe.String(unsafe.SliceData(body), len(body))
+	defer runtime.KeepAlive(body)
+
+	parsed := gjson.Parse(bodyView)
 	if !parsed.IsArray() {
-		return detectGeminiResponseSignal(body)
+		return detectGeminiResponseSignalFromString(bodyView)
 	}
 	var best geminiResponseSignal
 	parsed.ForEach(func(_, item gjson.Result) bool {
-		if sig, ok := detectGeminiResponseSignal([]byte(item.Raw)); ok && sig.Kind > best.Kind {
+		if sig, ok := detectGeminiResponseSignalFromString(item.Raw); ok && sig.Kind > best.Kind {
 			best = sig
 		}
 		return true
@@ -172,7 +208,10 @@ func isGeminiEmptyResponseBody(body []byte) bool {
 	if !gjson.ValidBytes(body) {
 		return false
 	}
-	parsed := gjson.ParseBytes(body)
+	bodyView := unsafe.String(unsafe.SliceData(body), len(body))
+	defer runtime.KeepAlive(body)
+
+	parsed := gjson.Parse(bodyView)
 	if parsed.IsArray() {
 		empty := true
 		parsed.ForEach(func(_, item gjson.Result) bool {
@@ -200,7 +239,15 @@ func isGeminiEmptyResponseObject(item gjson.Result) bool {
 		return true
 	}
 	candidates := item.Get("candidates")
-	return candidates.IsArray() && len(candidates.Array()) == 0 && !item.Get("promptFeedback").Exists()
+	if !candidates.IsArray() {
+		return false
+	}
+	hasCandidate := false
+	candidates.ForEach(func(_, _ gjson.Result) bool {
+		hasCandidate = true
+		return false
+	})
+	return !hasCandidate && !item.Get("promptFeedback").Exists()
 }
 
 // isGeminiContentFilterFinishReason 的集合与 gemini-cli 遥测的 CONTENT_FILTER 归类一致，并纳入同语义的图片枚举。

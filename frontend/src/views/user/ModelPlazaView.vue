@@ -305,13 +305,21 @@ function perRequestTiers(m: ModelPlazaModel): { label: string; price: string }[]
     ]
   }
   const hasSize =
-    tiers != null && (tiers.price_1k != null || tiers.price_2k != null || tiers.price_4k != null)
+    tiers != null &&
+    (tiers.price_1k != null ||
+      tiers.price_2k != null ||
+      tiers.price_4k != null ||
+      tiers.price_8k != null)
   if (hasSize) {
-    return [
+    const items = [
       { label: '1K', price: fold(tiers!.price_1k) },
       { label: '2K', price: fold(tiers!.price_2k) },
       { label: '4K', price: fold(tiers!.price_4k) },
     ]
+    if (tiers!.price_8k != null) {
+      items.push({ label: '8K', price: fold(tiers!.price_8k) })
+    }
+    return items
   }
   if (m.per_request_price != null) {
     const v = fold(m.per_request_price)
@@ -336,6 +344,8 @@ function tierBadgeClass(label: string): string {
     case '4K':
     case 'high':
       return 'border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-900/50 dark:bg-amber-900/20 dark:text-amber-300'
+    case '8K':
+      return 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900/50 dark:bg-rose-900/20 dark:text-rose-300'
     default:
       return 'border-gray-200 bg-gray-50 text-gray-700 dark:border-dark-600 dark:bg-dark-800 dark:text-gray-300'
   }

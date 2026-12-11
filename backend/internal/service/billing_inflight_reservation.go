@@ -385,6 +385,10 @@ type InflightEstimateRequest struct {
 	AudioUnits float64
 	// ImageQuality 二开：请求显式指定的图片质量，供按质量计费分组选估算档位（见 billing_inflight_reservation_fork.go）。
 	ImageQuality string
+	// ImageSize 二开：请求显式指定的图片分辨率/尺寸，供 Gemini 防 8K 高估（见 billing_inflight_reservation_fork.go）。
+	ImageSize string
+	// ImageAllow8K 二开：显式隔离开关，仅 Gemini 生图入口置 true；为 false 时 estimateOne 保持上游原逻辑。
+	ImageAllow8K bool
 }
 
 // inflightEstimateDeps 两种网关 service 共用的估算依赖。
@@ -541,7 +545,7 @@ func maxPerRequestPrice(resolved *ResolvedPricing) float64 {
 func validCost(v float64) bool { return v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0) }
 
 // estimateOne 估算单个候选计费模型（未乘倍率的 token 部分与按次部分分开返回，便于套用不同倍率）。
-func (d inflightEstimateDeps) estimateOne(ctx context.Context, apiKey *APIKey, model string, req InflightEstimateRequest, textRate, imageRate float64) float64 {
+func (d inflightEstimateDeps) estimateOne(ctx context.Context, apiKey *APIKey, model string, req InflightEstimateRequest, textRate, imageRate float64, sliceHasPerRequestImagePrice bool) float64 {
 	cfg := inflightReservationCfg(d.cfg)
 	units := req.Units
 	if units <= 0 {
@@ -577,17 +581,21 @@ func (d inflightEstimateDeps) estimateOne(ctx context.Context, apiKey *APIKey, m
 	switch req.Kind {
 	case InflightEstimateImage:
 		if perRequestMode {
-			cost = maxPerRequestPrice(resolved) * float64(units) * imageRate
+			cost = inflightPerRequestPrice(d.resolver, resolved, req) * float64(units) * imageRate
 		}
+		onlyConfigured := req.ImageAllow8K && (sliceHasPerRequestImagePrice || (perRequestMode && cost > 0))
 		if d.billing != nil {
 			cfgImg := imagePriceConfigFromAPIKey(apiKey)
-			for _, tier := range inflightImageEstimateTiers(apiKey, req.ImageQuality) {
+			for _, tier := range inflightImageEstimateTiers(apiKey, req.ImageQuality, req.ImageSize, req.ImageAllow8K) {
+				if onlyConfigured && !apiKeyHasConfiguredImagePrice(apiKey, tier) {
+					continue
+				}
 				if b := d.billing.CalculateImageCost(model, tier, units, cfgImg, imageRate); b != nil && b.ActualCost > cost {
 					cost = b.ActualCost
 				}
 			}
 		}
-		if cost <= 0 {
+		if cost <= 0 && !onlyConfigured {
 			cost = tokenCost()
 		}
 	case InflightEstimateVideo:
@@ -618,7 +626,7 @@ func (d inflightEstimateDeps) estimateOne(ctx context.Context, apiKey *APIKey, m
 			if resolved.Mode == BillingModeImage {
 				rate = imageRate
 			}
-			cost = maxPerRequestPrice(resolved) * float64(units) * rate
+			cost = inflightPerRequestPrice(d.resolver, resolved, req) * float64(units) * rate
 		} else if req.Kind != InflightEstimatePerRequest {
 			cost = tokenCost()
 		}
@@ -681,11 +689,17 @@ func (d inflightEstimateDeps) estimate(ctx context.Context, apiKey *APIKey, req 
 }
 
 func (d inflightEstimateDeps) estimateForContext(ctx context.Context, apiKey *APIKey, req InflightEstimateRequest, textRate, imageRate float64, composite bool) float64 {
+	req.ImageAllow8K = inflightAllow8K(ctx, apiKey, req)
 	primary, fallbacks, upstreamInput := inflightBillingModelCandidates(ctx, d, apiKey, req.Model)
+	hasChannelPerRequestImage := false
 	bestOf := func(models []string) float64 {
+		sliceHasPerRequest := hasChannelPerRequestImage || d.inflightSliceHasPerRequestImagePrice(ctx, apiKey, models, req)
+		if sliceHasPerRequest {
+			hasChannelPerRequestImage = true
+		}
 		best := 0.0
 		for _, m := range models {
-			if c := d.estimateOne(ctx, apiKey, m, req, textRate, imageRate); c > best {
+			if c := d.estimateOne(ctx, apiKey, m, req, textRate, imageRate, sliceHasPerRequest); c > best {
 				best = c
 			}
 		}

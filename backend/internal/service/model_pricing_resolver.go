@@ -467,21 +467,51 @@ func intervalToModelPricing(iv *PricingInterval, base *ModelPricing, chPricing *
 	return pricing
 }
 
-// GetRequestTierPrice 根据层级标签获取按次价格
-func (r *ModelPricingResolver) GetRequestTierPrice(resolved *ResolvedPricing, tierLabel string) float64 {
+// LookupRequestTierPrice 根据层级标签大小写无关获取按次价格，区分显式 $0 与未命中。
+func (r *ModelPricingResolver) LookupRequestTierPrice(resolved *ResolvedPricing, tierLabel string) (float64, bool) {
+	if resolved == nil {
+		return 0, false
+	}
+	target := strings.TrimSpace(tierLabel)
+	if target == "" {
+		return 0, false
+	}
 	for _, tier := range resolved.RequestTiers {
-		if tier.TierLabel == tierLabel && tier.PerRequestPrice != nil {
-			return *tier.PerRequestPrice
+		if strings.EqualFold(strings.TrimSpace(tier.TierLabel), target) && tier.PerRequestPrice != nil {
+			return *tier.PerRequestPrice, true
 		}
 	}
-	return 0
+	return 0, false
+}
+
+// GetRequestTierPrice 根据层级标签获取按次价格
+func (r *ModelPricingResolver) GetRequestTierPrice(resolved *ResolvedPricing, tierLabel string) float64 {
+	price, _ := r.LookupRequestTierPrice(resolved, tierLabel)
+	return price
+}
+
+// LookupRequestTierPriceByContext 根据 context token 数获取按次价格，跳过纯标签媒体档区间（TierLabel 非空且 MinTokens==0 && MaxTokens==nil）。
+func (r *ModelPricingResolver) LookupRequestTierPriceByContext(resolved *ResolvedPricing, totalContextTokens int) (float64, bool) {
+	if resolved == nil {
+		return 0, false
+	}
+	for i := range resolved.RequestTiers {
+		iv := &resolved.RequestTiers[i]
+		if strings.TrimSpace(iv.TierLabel) != "" && iv.MinTokens == 0 && iv.MaxTokens == nil {
+			continue
+		}
+		if matched := FindMatchingInterval(resolved.RequestTiers[i:i+1], totalContextTokens); matched != nil {
+			if matched.PerRequestPrice != nil {
+				return *matched.PerRequestPrice, true
+			}
+			return 0, false
+		}
+	}
+	return 0, false
 }
 
 // GetRequestTierPriceByContext 根据 context token 数获取按次价格
 func (r *ModelPricingResolver) GetRequestTierPriceByContext(resolved *ResolvedPricing, totalContextTokens int) float64 {
-	iv := FindMatchingInterval(resolved.RequestTiers, totalContextTokens)
-	if iv != nil && iv.PerRequestPrice != nil {
-		return *iv.PerRequestPrice
-	}
-	return 0
+	price, _ := r.LookupRequestTierPriceByContext(resolved, totalContextTokens)
+	return price
 }

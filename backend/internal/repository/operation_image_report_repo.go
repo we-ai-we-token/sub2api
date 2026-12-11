@@ -24,7 +24,7 @@ func NewOperationImageReportRepository(db *sql.DB) service.OperationImageReportR
 // ops_error_logs 用 oel.platform/oel.model）。
 func imageModelPredicate(platformCol, modelCol, platform string) string {
 	openai := fmt.Sprintf("(%s = 'openai' AND %s ILIKE 'gpt-image-2%%')", platformCol, modelCol)
-	gemini := fmt.Sprintf("(%s = 'gemini' AND %s ILIKE 'gemini-%%image%%')", platformCol, modelCol)
+	gemini := fmt.Sprintf("(%s = 'gemini' AND (%s ILIKE 'gemini-%%image%%' OR LOWER(%s) IN ('gemini-nano-banana-2.1', 'gemini-nano-banana-3')))", platformCol, modelCol, modelCol)
 	switch platform {
 	case service.OperationPlatformGemini:
 		return gemini
@@ -51,6 +51,15 @@ func modelRestrictionWhere(likePattern string) string {
 	return fmt.Sprintf(`jsonb_typeof(a.credentials -> 'model_mapping') = 'object' AND EXISTS (
 		SELECT 1 FROM jsonb_object_keys(a.credentials -> 'model_mapping') k WHERE k ILIKE '%s'
 	)`, likePattern)
+}
+
+// geminiModelRestrictionWhere 判断 Gemini 生图账号的「模型限制」（credentials.model_mapping 的 key）
+// 是否包含 gemini-%image% 或命名不含 image 的 nano banana 生图模型。依赖账号别名 a。
+func geminiModelRestrictionWhere() string {
+	return `jsonb_typeof(a.credentials -> 'model_mapping') = 'object' AND EXISTS (
+		SELECT 1 FROM jsonb_object_keys(a.credentials -> 'model_mapping') k
+		WHERE k ILIKE 'gemini-%image%' OR LOWER(k) IN ('gemini-nano-banana-2.1', 'gemini-nano-banana-3')
+	)`
 }
 
 // adobeMembershipWhere 判断 openai api 账号是否属于 adobe 渠道。依赖账号别名 a。
@@ -328,7 +337,7 @@ func (r *operationImageReportRepository) ListImageAccountConcurrency(ctx context
 	case service.ImageAccountCategoryAdobe:
 		cond = "a.platform = 'openai' AND a.type <> 'oauth' AND " + adobeMembershipWhere() + " AND " + modelRestrictionWhere("gpt-image-2%")
 	case service.ImageAccountCategoryGemini:
-		cond = "a.platform = 'gemini' AND " + modelRestrictionWhere("gemini-%image%")
+		cond = "a.platform = 'gemini' AND " + geminiModelRestrictionWhere()
 	default:
 		return nil, fmt.Errorf("operation image report repository: unknown account category %q", category)
 	}

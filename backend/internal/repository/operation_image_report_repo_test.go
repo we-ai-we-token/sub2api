@@ -187,3 +187,34 @@ func TestOperationImageReportListGroups(t *testing.T) {
 	require.Equal(t, "team-a", got[0].Name)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
+
+func TestGeminiNB3_OperationImageReportPredicatesIncludeNanoBanana(t *testing.T) {
+	wantGeminiWhere := "(a.platform = 'gemini' AND (ul.model ILIKE 'gemini-%image%' OR LOWER(ul.model) IN ('gemini-nano-banana-2.1', 'gemini-nano-banana-3')))"
+	require.Equal(t, wantGeminiWhere, imageModelWhere(service.OperationPlatformGemini))
+
+	wantGeminiErr := "(oel.platform = 'gemini' AND (oel.model ILIKE 'gemini-%image%' OR LOWER(oel.model) IN ('gemini-nano-banana-2.1', 'gemini-nano-banana-3')))"
+	require.Equal(t, wantGeminiErr, imageModelWhereErr(service.OperationPlatformGemini))
+
+	// 全平台分支同时包含 openai 与扩展后的 gemini 谓词，且不污染 openai 分支
+	both := imageModelWhere("")
+	require.Contains(t, both, "gpt-image-2%")
+	require.Contains(t, both, wantGeminiWhere)
+	require.NotContains(t, imageModelWhere(service.OperationPlatformOpenAI), "gemini-nano-banana")
+
+	// geminiModelRestrictionWhere 放行 gemini-%image% 及两个 nano-banana 生图模型
+	restriction := geminiModelRestrictionWhere()
+	require.Contains(t, restriction, "k ILIKE 'gemini-%image%'")
+	require.Contains(t, restriction, "LOWER(k) IN ('gemini-nano-banana-2.1', 'gemini-nano-banana-3')")
+	require.NotContains(t, restriction, "%s")
+
+	// ListImageAccountConcurrency(ImageAccountCategoryGemini) 使用扩展后的约束查询
+	db, mock := newSQLMock(t)
+	repo := &operationImageReportRepository{sql: db}
+	mock.ExpectQuery(`gemini-nano-banana-2\.1.*gemini-nano-banana-3`).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "concurrency"}).AddRow(int64(5089), 10))
+	got, err := repo.ListImageAccountConcurrency(context.Background(), service.ImageAccountCategoryGemini)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Equal(t, int64(5089), got[0].AccountID)
+	require.NoError(t, mock.ExpectationsWereMet())
+}

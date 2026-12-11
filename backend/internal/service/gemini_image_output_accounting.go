@@ -1,27 +1,25 @@
 package service
 
 import (
-	"strings"
-
 	"github.com/gin-gonic/gin"
-	"github.com/tidwall/gjson"
 )
 
 // geminiImageOutputCounterKey 是请求级图片计数器挂在 gin.Context 上的键。
 const geminiImageOutputCounterKey = "gemini_image_output_counter"
 
-// geminiImageOutputCounter 记录一次转发里 Gemini 上游真正回吐的图片数量。
+// geminiImageOutputCounter 记录一次转发里 Gemini 上游真正回吐的图片数量与探测到的栅格尺寸。
 //
-// 取「单个 payload 内的最大值」而不是累加：Gemini 兼容上游的 SSE 分片可能是
-// 累积式的（同一份内容在后续 chunk 里重复整段回来——本文件同目录的
-// computeGeminiTextDelta 就是为此存在的），逐 chunk 累加会把同一张图算很多次。
-// 计费上宁可少算不可多算，所以用 max 兜底：
-//   - 非流式：整份响应体只观测一次，max 即真实张数；
-//   - 累积式流：最后一个 chunk 含全部图片，max 仍是真实张数；
-//   - 增量式流且多图分散在不同 chunk：会低估到 1，与改动前的模型名启发式同值，
-//     不构成回退。
+// 采用基于轻量内容指纹的 multiset-max 计数，同时正确处理：
+//   - 非流式与单 chunk SSE（如 gemini-go 多图层）；
+//   - 累积式 SSE（重复整段重发不重复计费，同 chunk 内两张同内容图精确计 2）；
+//   - 增量式 SSE（多图分散在不同 chunk 时逐图累计）；
+//   - 思考草稿图跳过（thought: true 仅在计费层跳过，不改客户端响应）；
+//   - SVG_LAYERING 栅格优先口径（rasterTotal > 0 ? rasterTotal : svgTotal）。
 type geminiImageOutputCounter struct {
-	count int
+	rasterCounts map[geminiImageFingerprint]int
+	svgCounts    map[geminiImageFingerprint]int
+	rasterDims   map[geminiImageFingerprint]string
+	rasterOrder  []geminiImageFingerprint
 }
 
 // beginGeminiImageOutputObservation 在每次 Forward 开头重置计数器。
@@ -55,9 +53,7 @@ func observeGeminiImageOutputs(c *gin.Context, payload []byte) {
 	if counter == nil {
 		return
 	}
-	if count := countGeminiImageOutputs(payload); count > counter.count {
-		counter.count = count
-	}
+	counter.observePayload(payload, true)
 }
 
 func observedGeminiImageOutputs(c *gin.Context) int {
@@ -65,7 +61,15 @@ func observedGeminiImageOutputs(c *gin.Context) int {
 	if counter == nil {
 		return 0
 	}
-	return counter.count
+	return counter.totalCount()
+}
+
+func observedGeminiImageOutputSizes(c *gin.Context) []string {
+	counter := geminiImageOutputCounterFromContext(c)
+	if counter == nil {
+		return nil
+	}
+	return counter.outputSizes()
 }
 
 // resolveGeminiImageCount 决定本次请求按几张图计费。
@@ -90,45 +94,11 @@ func resolveGeminiImageCount(c *gin.Context, originalModel, mappedModel string) 
 }
 
 // countGeminiImageOutputs 统计一段 Gemini 响应 JSON 里的图片 part。
-// 同时识别 inlineData、fileData 及 SDK/中转使用的 snake_case 字段。
+// 同时识别 inlineData、fileData 及 SDK/中转使用的 snake_case 字段，复用请求级观测口径。
+//
+//nolint:unused // 供 //go:build unit 测试调用
 func countGeminiImageOutputs(payload []byte) int {
-	if len(payload) == 0 || !gjson.ValidBytes(payload) {
-		return 0
-	}
-	count := 0
-	gjson.GetBytes(payload, "candidates").ForEach(func(_, candidate gjson.Result) bool {
-		candidate.Get("content.parts").ForEach(func(_, part gjson.Result) bool {
-			if geminiPartIsImage(part) {
-				count++
-			}
-			return true
-		})
-		return true
-	})
-	return count
-}
-
-func geminiPartIsImage(part gjson.Result) bool {
-	for _, key := range []string{"inlineData", "inline_data", "fileData", "file_data"} {
-		image := part.Get(key)
-		mimeType := image.Get("mimeType")
-		if !mimeType.Exists() {
-			mimeType = image.Get("mime_type")
-		}
-		if !isGeminiInlineImageMIMEType(strings.ToLower(strings.TrimSpace(mimeType.String()))) {
-			continue
-		}
-		data := image.Get("data")
-		if key == "fileData" || key == "file_data" {
-			data = image.Get("fileUri")
-			if !data.Exists() {
-				data = image.Get("file_uri")
-			}
-		}
-		// 只认带有实际数据或 URI 的图片 part；同一个 part 最多计费一次。
-		if data.Type == gjson.String && strings.TrimSpace(data.String()) != "" {
-			return true
-		}
-	}
-	return false
+	var counter geminiImageOutputCounter
+	counter.observePayload(payload, false)
+	return counter.totalCount()
 }

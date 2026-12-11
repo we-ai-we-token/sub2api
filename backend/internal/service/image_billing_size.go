@@ -7,9 +7,11 @@ import (
 )
 
 const (
-	ImageBillingSize1K = "1K"
-	ImageBillingSize2K = "2K"
-	ImageBillingSize4K = "4K"
+	ImageBillingSize1K    = "1K"
+	ImageBillingSize2K    = "2K"
+	ImageBillingSize4K    = "4K"
+	ImageBillingSize8K    = "8K"
+	ImageBillingSizeMixed = "mixed"
 
 	OpenAIImageQualityLow    = "low"
 	OpenAIImageQualityMedium = "medium"
@@ -165,6 +167,9 @@ func ApplyOpenAIImageBillingResolution(result *OpenAIForwardResult) {
 	if result == nil || result.ImageCount <= 0 {
 		return
 	}
+	if strings.TrimSpace(result.ImageSizeSource) != "" {
+		return
+	}
 	inputSize := strings.TrimSpace(result.ImageInputSize)
 	if inputSize == "" && strings.TrimSpace(result.ImageSize) != ImageBillingSize2K {
 		inputSize = strings.TrimSpace(result.ImageSize)
@@ -173,7 +178,12 @@ func ApplyOpenAIImageBillingResolution(result *OpenAIForwardResult) {
 	if len(outputSizes) == 0 && strings.TrimSpace(result.ImageOutputSize) != "" {
 		outputSizes = []string{result.ImageOutputSize}
 	}
-	resolved := ResolveImageBillingSize(inputSize, outputSizes)
+	var resolved ImageBillingSizeResolution
+	if result.ImageSizeByPixelArea {
+		resolved = resolveGeminiImageBillingSize(inputSize, outputSizes)
+	} else {
+		resolved = ResolveImageBillingSize(inputSize, outputSizes)
+	}
 	applyImageBillingResolution(
 		&result.ImageSize,
 		&result.ImageInputSize,
@@ -188,6 +198,9 @@ func ApplyForwardImageBillingResolution(result *ForwardResult) {
 	if result == nil || result.ImageCount <= 0 {
 		return
 	}
+	if strings.TrimSpace(result.ImageSizeSource) != "" {
+		return
+	}
 	inputSize := strings.TrimSpace(result.ImageInputSize)
 	if inputSize == "" && strings.TrimSpace(result.ImageSize) != ImageBillingSize2K {
 		inputSize = strings.TrimSpace(result.ImageSize)
@@ -196,7 +209,12 @@ func ApplyForwardImageBillingResolution(result *ForwardResult) {
 	if len(outputSizes) == 0 && strings.TrimSpace(result.ImageOutputSize) != "" {
 		outputSizes = []string{result.ImageOutputSize}
 	}
-	resolved := ResolveImageBillingSize(inputSize, outputSizes)
+	var resolved ImageBillingSizeResolution
+	if result.ImageSizeByPixelArea {
+		resolved = resolveGeminiImageBillingSize(inputSize, outputSizes)
+	} else {
+		resolved = ResolveImageBillingSize(inputSize, outputSizes)
+	}
 	applyImageBillingResolution(
 		&result.ImageSize,
 		&result.ImageInputSize,
@@ -272,6 +290,8 @@ func imageTierRank(tier string) int {
 		return 2
 	case ImageBillingSize4K:
 		return 3
+	case ImageBillingSize8K:
+		return 4
 	default:
 		return 0
 	}
@@ -282,7 +302,7 @@ func normalizeImageSizeBreakdown(in map[string]int) map[string]int {
 		return nil
 	}
 	out := make(map[string]int, len(in))
-	for _, tier := range []string{ImageBillingSize1K, ImageBillingSize2K, ImageBillingSize4K} {
+	for _, tier := range []string{ImageBillingSize1K, ImageBillingSize2K, ImageBillingSize4K, ImageBillingSize8K} {
 		if count := in[tier]; count > 0 {
 			out[tier] = count
 		}

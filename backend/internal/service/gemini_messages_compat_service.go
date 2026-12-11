@@ -1609,14 +1609,38 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 
 	// 图片生成计费
 	imageInputSize := s.extractImageInputSize(body)
-	imageSize := normalizeOpenAIImageSizeTier(imageInputSize)
 	imageCount := resolveGeminiImageCount(c, originalModel, mappedModel)
 	// 客户端在收到结束分片前断开时只计已送达的图片。
 	if clientDisconnect && !streamFinished {
 		imageCount = observedGeminiImageOutputs(c)
 	}
 
-	return &ForwardResult{
+	if !isGeminiNative8KBillingAccount(account) {
+		return &ForwardResult{
+			RequestID:                     requestID,
+			UpstreamHeaders:               resp.Header,
+			Usage:                         *usage,
+			Model:                         originalModel,
+			UpstreamModel:                 mappedModel,
+			UpstreamResponseModel:         observedUpstreamResponseModel(c),
+			UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),
+			Stream:                        stream,
+			ReasoningEffort:               extractGeminiPlatformReasoningEffort(account, body, mappedModel),
+			Duration:                      time.Since(startTime),
+			FirstTokenMs:                  firstTokenMs,
+			ClientDisconnect:              clientDisconnect,
+			ImageEndpoint:                 imageCount > 0,
+			ImageCount:                    imageCount,
+			ImageSize:                     normalizeOpenAIImageSizeTier(imageInputSize),
+			ImageInputSize:                imageInputSize,
+			UpstreamPriceMultiplier:       VertexUpstreamPriceMultiplier(account, mappedModel, cachedContentLocation),
+		}, nil
+	}
+
+	imageSize := NormalizeGeminiImageBillingTierOrDefault(imageInputSize)
+	imageOutputSizes := observedGeminiImageOutputSizes(c)
+
+	result := &ForwardResult{
 		RequestID:                     requestID,
 		UpstreamHeaders:               resp.Header,
 		Usage:                         *usage,
@@ -1633,8 +1657,12 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		ImageCount:                    imageCount,
 		ImageSize:                     imageSize,
 		ImageInputSize:                imageInputSize,
+		ImageOutputSizes:              imageOutputSizes,
+		ImageSizeByPixelArea:          true,
 		UpstreamPriceMultiplier:       VertexUpstreamPriceMultiplier(account, mappedModel, cachedContentLocation),
-	}, nil
+	}
+	ApplyForwardImageBillingResolution(result)
+	return result, nil
 }
 
 // checkErrorPolicyInLoop 在重试循环内对上游错误响应检查错误策略，resp 已重建可直接使用。
@@ -2688,36 +2716,47 @@ func collectGeminiSSEObserved(cfg *config.Config, body io.Reader, isOAuth bool, 
 	var last map[string]any
 	var lastWithParts map[string]any
 	var collectedTextParts []string // Collect all text parts for aggregation
+	var mediaCollector geminiSSEMediaCollector
 	var grounding geminiGroundingAccumulator
 	usage := &ClaudeUsage{}
 	stats := geminiSSECollectStats{fallback: &geminiSSEFallbackBody{}}
 
+	finalize := func() map[string]any {
+		base := pickGeminiCollectResult(last, lastWithParts)
+		if mediaCollector.needsMerge() {
+			return attachGeminiGroundingMetadata(mergeCollectedGeminiMediaParts(base, last, &mediaCollector), grounding.Raw())
+		}
+		return attachGeminiGroundingMetadata(mergeCollectedTextParts(base, collectedTextParts), grounding.Raw())
+	}
+
+	sseDataPrefix := []byte("data:")
+	sseDoneMarker := []byte("[DONE]")
+
 	for {
-		line, err := reader.ReadLineString()
-		if len(line) > 0 {
-			trimmed := strings.TrimRight(line, "\r\n")
-			if !strings.HasPrefix(trimmed, "data:") {
+		line, err := reader.ReadLine()
+		if len(line) > 0 && (err == nil || errors.Is(err, io.EOF)) {
+			trimmed := bytes.TrimRight(line, "\r\n")
+			if !bytes.HasPrefix(trimmed, sseDataPrefix) {
 				if stats.dataEvents == 0 {
-					stats.fallback.AddLine(trimmed)
+					stats.fallback.AddLine(string(trimmed))
 				}
 			} else {
-				payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
-				switch payload {
-				case "", "[DONE]":
-					if payload == "[DONE]" {
-						return attachGeminiGroundingMetadata(mergeCollectedTextParts(pickGeminiCollectResult(last, lastWithParts), collectedTextParts), grounding.Raw()), usage, stats, nil
-					}
-				default:
+				payload := bytes.TrimSpace(bytes.TrimPrefix(trimmed, sseDataPrefix))
+				if len(payload) == 0 {
+					// empty data line
+				} else if bytes.Equal(payload, sseDoneMarker) {
+					return finalize(), usage, stats, nil
+				} else {
 					var parsed map[string]any
 					var rawBytes []byte
 					if isOAuth {
-						innerBytes, err := unwrapGeminiResponse([]byte(payload))
-						if err == nil {
+						innerBytes, uwErr := unwrapGeminiResponse(payload)
+						if uwErr == nil {
 							rawBytes = innerBytes
 							_ = json.Unmarshal(innerBytes, &parsed)
 						}
 					} else {
-						rawBytes = []byte(payload)
+						rawBytes = payload
 						_ = json.Unmarshal(rawBytes, &parsed)
 					}
 					if len(rawBytes) > 0 {
@@ -2734,6 +2773,7 @@ func collectGeminiSSEObserved(cfg *config.Config, body io.Reader, isOAuth bool, 
 						}
 						if parts := extractGeminiParts(parsed); len(parts) > 0 {
 							lastWithParts = parsed
+							mediaCollector.observeParts(parts)
 							// Collect text from each part for aggregation
 							for _, part := range parts {
 								if text, ok := part["text"].(string); ok && text != "" {
@@ -2754,7 +2794,7 @@ func collectGeminiSSEObserved(cfg *config.Config, body io.Reader, isOAuth bool, 
 		}
 	}
 
-	return attachGeminiGroundingMetadata(mergeCollectedTextParts(pickGeminiCollectResult(last, lastWithParts), collectedTextParts), grounding.Raw()), usage, stats, nil
+	return finalize(), usage, stats, nil
 }
 
 func pickGeminiCollectResult(last map[string]any, lastWithParts map[string]any) map[string]any {
@@ -2947,7 +2987,9 @@ func (s *GeminiMessagesCompatService) handleNativeNonStreamingResponse(c *gin.Co
 		logger.LegacyPrintf("service.gemini_messages_compat", "[GeminiAPI] ========================================")
 	}
 
-	respBody, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
+	respBody, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, func(c *gin.Context) {
+		_ = s.writeGoogleError(c, http.StatusBadGateway, "Upstream response too large")
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -3028,30 +3070,34 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 	clientDisconnect := false
 	finished := false
 
+	sseDataPrefix := []byte("data:")
+	sseDoneMarker := []byte("[DONE]")
+	sseWritePrefix := []byte("data: ")
+	sseWriteSuffix := []byte("\n\n")
+
 	for {
-		line, err := reader.ReadLineString()
+		line, err := reader.ReadLine()
 		// 读错误时 line 是未以换行结尾的残行，不透传也不参与用量统计；EOF 时的末行完整有效。
 		if len(line) > 0 && (err == nil || errors.Is(err, io.EOF)) {
-			trimmed := strings.TrimRight(line, "\r\n")
-			if strings.HasPrefix(trimmed, "data:") {
-				payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
+			trimmed := bytes.TrimRight(line, "\r\n")
+			if bytes.HasPrefix(trimmed, sseDataPrefix) {
+				payload := bytes.TrimSpace(bytes.TrimPrefix(trimmed, sseDataPrefix))
 				// Keepalive / done markers
-				if payload == "" || payload == "[DONE]" {
-					_, _ = io.WriteString(c.Writer, line)
+				if len(payload) == 0 || bytes.Equal(payload, sseDoneMarker) {
+					_, _ = c.Writer.Write(line)
 					flusher.Flush()
 				} else {
-					var rawToWrite string
-					rawToWrite = payload
+					rawToWrite := payload
 
 					var rawBytes []byte
 					if isOAuth {
-						innerBytes, err := unwrapGeminiResponse([]byte(payload))
-						if err == nil {
-							rawToWrite = string(innerBytes)
+						innerBytes, uwErr := unwrapGeminiResponse(payload)
+						if uwErr == nil {
+							rawToWrite = innerBytes
 							rawBytes = innerBytes
 						}
 					} else {
-						rawBytes = []byte(payload)
+						rawBytes = payload
 					}
 
 					sawDataEvent = true
@@ -3075,18 +3121,20 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 
 					if isOAuth {
 						// SSE format requires double newline (\n\n) to separate events
-						_, _ = fmt.Fprintf(c.Writer, "data: %s\n\n", rawToWrite)
+						_, _ = c.Writer.Write(sseWritePrefix)
+						_, _ = c.Writer.Write(rawToWrite)
+						_, _ = c.Writer.Write(sseWriteSuffix)
 					} else {
 						// Pass-through for AI Studio responses.
-						_, _ = io.WriteString(c.Writer, line)
+						_, _ = c.Writer.Write(line)
 					}
 					flusher.Flush()
 				}
 			} else {
 				if !sawDataEvent {
-					fallback.AddLine(trimmed)
+					fallback.AddLine(string(trimmed))
 				}
-				_, _ = io.WriteString(c.Writer, line)
+				_, _ = c.Writer.Write(line)
 				flusher.Flush()
 			}
 		}
@@ -3251,14 +3299,18 @@ func extractGeminiUsage(data []byte) *ClaudeUsage {
 	cached := usage.Get("cachedContentTokenCount")
 	thoughts := usage.Get("thoughtsTokenCount")
 
-	// 从 candidatesTokensDetails 提取 IMAGE 模态 token 数
-	var imageTokens gjson.Result
+	// 从 candidatesTokensDetails 累加所有 IMAGE 模态 token 数（多图层/多图可能拆成多条明细）
+	var imageTokensTotal int
+	var hasImageTokens bool
 	candidateDetails := usage.Get("candidatesTokensDetails")
 	if candidateDetails.Exists() {
 		candidateDetails.ForEach(func(_, detail gjson.Result) bool {
 			if detail.Get("modality").String() == "IMAGE" {
-				imageTokens = detail.Get("tokenCount")
-				return false
+				tc := detail.Get("tokenCount")
+				if tc.Type != gjson.Null {
+					hasImageTokens = true
+					imageTokensTotal += int(tc.Int())
+				}
 			}
 			return true
 		})
@@ -3267,7 +3319,7 @@ func extractGeminiUsage(data []byte) *ClaudeUsage {
 	// A frame without usage counters must not replace usage already seen in the stream.
 	// Explicit zeroes are valid counters.
 	if prompt.Type == gjson.Null && cand.Type == gjson.Null && cached.Type == gjson.Null &&
-		thoughts.Type == gjson.Null && imageTokens.Type == gjson.Null {
+		thoughts.Type == gjson.Null && !hasImageTokens {
 		return nil
 	}
 
@@ -3279,7 +3331,7 @@ func extractGeminiUsage(data []byte) *ClaudeUsage {
 		InputTokens:          max(int(prompt.Int())-cacheReadTokens, 0),
 		OutputTokens:         int(cand.Int() + thoughts.Int()),
 		CacheReadInputTokens: cacheReadTokens,
-		ImageOutputTokens:    int(imageTokens.Int()),
+		ImageOutputTokens:    imageTokensTotal,
 	}
 }
 
@@ -4539,20 +4591,5 @@ func convertClaudeGenerationConfig(req map[string]any) map[string]any {
 }
 
 func (s *GeminiMessagesCompatService) extractImageInputSize(body []byte) string {
-	var req struct {
-		GenerationConfig *struct {
-			ImageConfig *struct {
-				ImageSize string `json:"imageSize"`
-			} `json:"imageConfig"`
-		} `json:"generationConfig"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		return ""
-	}
-
-	if req.GenerationConfig != nil && req.GenerationConfig.ImageConfig != nil {
-		return strings.TrimSpace(req.GenerationConfig.ImageConfig.ImageSize)
-	}
-
-	return ""
+	return ExtractGeminiImageInputSize(body)
 }

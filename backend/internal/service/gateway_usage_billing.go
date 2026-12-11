@@ -1314,83 +1314,114 @@ func (s *GatewayService) calculateImageCost(
 	billingModel string,
 	multiplier float64,
 ) *CostBreakdown {
-	sizeTier := NormalizeImageBillingTierOrDefault(result.ImageSize)
 	forcePerImage := imageCountBillingApplies(apiKey, result.ImageEndpoint)
 	resolved := s.resolveChannelPricing(ctx, billingModel, apiKey)
-	// 分组定价只有按次/图片模式才能按张结算。token 模式缺少 token 输入时会算出
-	// $0，必须回落到分组图片价或默认图片价，避免开关开启后图片完全免费。
-	if resolved != nil && resolved.Source == PricingSourceGroup &&
-		(resolved.Mode == BillingModePerRequest || resolved.Mode == BillingModeImage) {
-		gid := apiKey.Group.ID
-		cost, err := s.billingService.CalculateCostUnified(CostInput{
-			Ctx: ctx, Model: billingModel, GroupID: &gid, Group: apiKey.Group,
-			RequestCount: result.ImageCount, SizeTier: sizeTier,
-			RateMultiplier: multiplier, Resolver: s.resolver, Resolved: resolved,
-			ReasoningEffort: optionalStringValue(result.ReasoningEffort),
-		})
-		if err == nil {
-			return cost
-		}
-	}
 	groupConfig := imagePriceConfigFromAPIKey(apiKey)
-	if apiKeyHasConfiguredImagePrice(apiKey, sizeTier) {
-		return s.billingService.CalculateImageCost(billingModel, sizeTier, result.ImageCount, groupConfig, multiplier)
-	}
-	if resolved != nil && resolved.Source == PricingSourceChannel {
-		tokens := UsageTokens{
-			InputTokens:       result.Usage.InputTokens,
-			OutputTokens:      result.Usage.OutputTokens,
-			ImageOutputTokens: result.Usage.ImageOutputTokens,
-		}
-		switch {
-		case resolved.Mode == BillingModePerRequest || resolved.Mode == BillingModeImage:
-			// 按次/图片模式按请求张数结算。Tokens 不参与计价，但尺寸档未命中时
-			// calculatePerRequestCost 要用它匹配按上下文分档的单价，不能省略。
-			gid := apiKey.Group.ID
-			cost, err := s.billingService.CalculateCostUnified(CostInput{
-				Ctx:             ctx,
-				Model:           billingModel,
-				GroupID:         &gid,
-				Group:           apiKey.Group,
-				Tokens:          tokens,
-				RequestCount:    result.ImageCount,
-				SizeTier:        sizeTier,
-				ReasoningEffort: optionalStringValue(result.ReasoningEffort),
-				RateMultiplier:  multiplier,
-				Resolver:        s.resolver,
-				Resolved:        resolved,
-			})
-			if err != nil {
-				logger.LegacyPrintf("service.gateway", "Calculate image channel cost failed: %v", err)
-				return &CostBreakdown{ActualCost: 0}
-			}
-			return cost
-		case !forcePerImage:
-			// token 模式且开关未强制按张：保持原 token 计费。
-			gid := apiKey.Group.ID
-			cost, err := s.billingService.CalculateCostUnified(CostInput{
-				Ctx:             ctx,
-				Model:           billingModel,
-				GroupID:         &gid,
-				Group:           apiKey.Group,
-				Tokens:          tokens,
-				RequestCount:    result.ImageCount,
-				SizeTier:        sizeTier,
-				ReasoningEffort: optionalStringValue(result.ReasoningEffort),
-				RateMultiplier:  multiplier,
-				Resolver:        s.resolver,
-				Resolved:        resolved,
-			})
-			if err != nil {
-				logger.LegacyPrintf("service.gateway", "Calculate image token cost failed: %v", err)
-				return &CostBreakdown{ActualCost: 0}
-			}
-			return cost
-		}
-		// token 模式 + 开关强制按张：跳过 token 分支，落到下面的按张计费。
+	tokens := UsageTokens{
+		InputTokens:       result.Usage.InputTokens,
+		OutputTokens:      result.Usage.OutputTokens,
+		ImageOutputTokens: result.Usage.ImageOutputTokens,
 	}
 
-	return s.billingService.CalculateImageCost(billingModel, sizeTier, result.ImageCount, groupConfig, multiplier)
+	calcChannelTokenCost := func(tier string) *CostBreakdown {
+		gid := apiKey.Group.ID
+		cost, err := s.billingService.CalculateCostUnified(CostInput{
+			Ctx:             ctx,
+			Model:           billingModel,
+			GroupID:         &gid,
+			Group:           apiKey.Group,
+			Tokens:          tokens,
+			RequestCount:    result.ImageCount,
+			SizeTier:        tier,
+			ReasoningEffort: optionalStringValue(result.ReasoningEffort),
+			RateMultiplier:  multiplier,
+			Resolver:        s.resolver,
+			Resolved:        resolved,
+		})
+		if err != nil {
+			logger.LegacyPrintf("service.gateway", "Calculate image token cost failed: %v", err)
+			return &CostBreakdown{ActualCost: 0}
+		}
+		return cost
+	}
+
+	calcSingleTier := func(tier string, count int) *CostBreakdown {
+		// 分组定价只有按次/图片模式才能按张结算。token 模式缺少 token 输入时会算出
+		// $0，必须回落到分组图片价或默认图片价，避免开关开启后图片完全免费。
+		if resolved != nil && resolved.Source == PricingSourceGroup &&
+			(resolved.Mode == BillingModePerRequest || resolved.Mode == BillingModeImage) {
+			gid := apiKey.Group.ID
+			cost, err := s.billingService.CalculateCostUnified(CostInput{
+				Ctx: ctx, Model: billingModel, GroupID: &gid, Group: apiKey.Group,
+				RequestCount: count, SizeTier: tier,
+				RateMultiplier: multiplier, Resolver: s.resolver, Resolved: resolved,
+				ReasoningEffort: optionalStringValue(result.ReasoningEffort),
+			})
+			if err == nil {
+				return cost
+			}
+		}
+		if apiKeyHasConfiguredImagePrice(apiKey, tier) {
+			return s.billingService.CalculateImageCost(billingModel, tier, count, groupConfig, multiplier)
+		}
+		if resolved != nil && resolved.Source == PricingSourceChannel {
+			switch {
+			case resolved.Mode == BillingModePerRequest || resolved.Mode == BillingModeImage:
+				// 按次/图片模式按请求张数结算。Tokens 不参与计价，但尺寸档未命中时
+				// calculatePerRequestCost 要用它匹配按上下文分档的单价，不能省略。
+				gid := apiKey.Group.ID
+				cost, err := s.billingService.CalculateCostUnified(CostInput{
+					Ctx:             ctx,
+					Model:           billingModel,
+					GroupID:         &gid,
+					Group:           apiKey.Group,
+					Tokens:          tokens,
+					RequestCount:    count,
+					SizeTier:        tier,
+					ReasoningEffort: optionalStringValue(result.ReasoningEffort),
+					RateMultiplier:  multiplier,
+					Resolver:        s.resolver,
+					Resolved:        resolved,
+				})
+				if err != nil {
+					logger.LegacyPrintf("service.gateway", "Calculate image channel cost failed: %v", err)
+					return &CostBreakdown{ActualCost: 0}
+				}
+				return cost
+			case !forcePerImage:
+				// token 模式且开关未强制按张：保持原 token 计费。
+				return calcChannelTokenCost(tier)
+			}
+			// token 模式 + 开关强制按张：跳过 token 分支，落到下面的按张计费。
+		}
+
+		return s.billingService.CalculateImageCost(billingModel, tier, count, groupConfig, multiplier)
+	}
+
+	if result.ImageSizeByPixelArea &&
+		result.ImageSize == ImageBillingSizeMixed &&
+		len(result.ImageSizeBreakdown) > 1 {
+		fallbackTier := highestImageTierInBreakdown(result.ImageSizeBreakdown)
+		plan, ok := geminiMixedImageTierCounts(result.ImageCount, result.ImageInputSize, result.ImageSizeBreakdown)
+		if !ok {
+			return calcSingleTier(fallbackTier, result.ImageCount)
+		}
+		// 防御性 token 模式前置短路：仅当混合计划中每一档均配置了分组平铺价时才逐档按张结算，
+		// 否则直接走单次 token 计费，避免把整次请求 token 重复计费或与部分平铺价混算。
+		if resolved != nil && resolved.Source == PricingSourceChannel &&
+			resolved.Mode == BillingModeToken && !forcePerImage {
+			if !geminiMixedAllTiersHaveGroupFlatImagePrice(apiKey, plan) {
+				return calcChannelTokenCost(fallbackTier)
+			}
+		}
+		return sumGeminiMixedImageCosts(plan, calcSingleTier)
+	}
+
+	sizeTier := NormalizeImageBillingTierOrDefault(result.ImageSize)
+	if result.ImageSizeByPixelArea {
+		sizeTier = NormalizeGeminiImageBillingTierOrDefault(result.ImageSize)
+	}
+	return calcSingleTier(sizeTier, result.ImageCount)
 }
 
 func (usage ClaudeUsage) billingUsageTokens() UsageTokens {

@@ -193,6 +193,8 @@ func (g *Group) GetImagePrice(imageSize string) *float64 {
 		return g.ImagePrice2K
 	case "4K":
 		return g.ImagePrice4K
+	case ImageBillingSize8K, ImageBillingSizeMixed:
+		return nil
 	case "low":
 		return g.ImagePriceLow
 	case "medium":

@@ -912,7 +912,9 @@
             <label
               v-if="
                 createForm.allow_image_generation &&
-                (createForm.platform === 'composite' || createForm.platform === 'openai')
+                (createForm.platform === 'composite' ||
+                  createForm.platform === 'openai' ||
+                  createForm.platform === 'gemini')
               "
               class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300"
             >
@@ -2574,7 +2576,9 @@
             <label
               v-if="
                 editForm.allow_image_generation &&
-                (editForm.platform === 'composite' || editForm.platform === 'openai')
+                (editForm.platform === 'composite' ||
+                  editForm.platform === 'openai' ||
+                  editForm.platform === 'gemini')
               "
               class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300"
             >
@@ -5650,7 +5654,9 @@ const resetDisabledBatchImagePricing = (
   }
   if (
     !form.allow_image_generation ||
-    (form.platform !== "composite" && form.platform !== "openai")
+    (form.platform !== "composite" &&
+      form.platform !== "openai" &&
+      form.platform !== "gemini")
   ) {
     form.image_count_billing = false;
   }

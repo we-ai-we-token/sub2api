@@ -7,7 +7,12 @@ import (
 	"io"
 	"mime"
 	"mime/multipart"
+	"runtime"
+	"strconv"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
+	"unsafe"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
@@ -121,6 +126,349 @@ func imageStorageObjectKeyBase(ctx context.Context, c *gin.Context) string {
 	return ""
 }
 
+// scanJSONString 从 s[start] == '"' 开始定位完整 JSON 字符串字面量的结束下标（含右引号）。
+// 利用 strings.IndexByte 跳过非引号段，零堆分配，即使字符串含大量 \/ 转义也能全速扫描。
+func scanJSONString(s string, start int) (int, bool) {
+	if start >= len(s) || s[start] != '"' {
+		return start, false
+	}
+	i := start + 1
+	for i < len(s) {
+		rel := strings.IndexByte(s[i:], '"')
+		if rel < 0 {
+			return len(s), false
+		}
+		q := i + rel
+		bs := 0
+		for j := q - 1; j > start && s[j] == '\\'; j-- {
+			bs++
+		}
+		if bs%2 == 0 {
+			return q + 1, true
+		}
+		i = q + 1
+	}
+	return len(s), false
+}
+
+func scanJSONComposite(s string, start int) (int, bool) {
+	depth := 0
+	for i := start; i < len(s); {
+		switch s[i] {
+		case '"':
+			end, ok := scanJSONString(s, i)
+			if !ok {
+				return len(s), false
+			}
+			i = end
+			continue
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+			if depth == 0 {
+				return i + 1, true
+			}
+		}
+		i++
+	}
+	return len(s), false
+}
+
+func scanJSONNumber(s string, i int) int {
+	i++
+	for ; i < len(s); i++ {
+		if s[i] <= ' ' || s[i] == ',' || s[i] == ']' || s[i] == '}' {
+			return i
+		}
+	}
+	return i
+}
+
+func scanJSONLiteral(s string, i int) int {
+	i++
+	for ; i < len(s); i++ {
+		if s[i] < 'a' || s[i] > 'z' {
+			return i
+		}
+	}
+	return i
+}
+
+func scanJSONValue(s string, i int) (end int, kind gjson.Type, ok bool) {
+	if i >= len(s) {
+		return i, gjson.Null, false
+	}
+	switch s[i] {
+	case '"':
+		end, ok = scanJSONString(s, i)
+		return end, gjson.String, ok
+	case '{', '[':
+		end, ok = scanJSONComposite(s, i)
+		return end, gjson.JSON, ok
+	case 't':
+		return scanJSONLiteral(s, i), gjson.True, true
+	case 'f':
+		return scanJSONLiteral(s, i), gjson.False, true
+	case 'n':
+		if i+1 < len(s) && s[i+1] != 'u' {
+			return scanJSONNumber(s, i), gjson.Number, true
+		}
+		return scanJSONLiteral(s, i), gjson.Null, true
+	case '+', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'i', 'I', 'N':
+		return scanJSONNumber(s, i), gjson.Number, true
+	default:
+		return i, gjson.Null, false
+	}
+}
+
+// gjsonHexRune4 与 tidwall/gjson 内部 runeit 语义完全一致：非法 4 位十六进制返回 0，零堆分配。
+func gjsonHexRune4(s string) rune {
+	if len(s) < 4 {
+		return 0
+	}
+	var n rune
+	for i := 0; i < 4; i++ {
+		c := s[i]
+		var d rune
+		switch {
+		case c >= '0' && c <= '9':
+			d = rune(c - '0')
+		case c >= 'a' && c <= 'f':
+			d = rune(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			d = rune(c-'A') + 10
+		default:
+			return 0
+		}
+		n = (n << 4) | d
+	}
+	return n
+}
+
+// unescapedJSONStringByteLen 零分配计算去引号后的 JSON 字符串内容经 gjson.unescape 后的精确 UTF-8 字节长度。
+// 与 tidwall/gjson@v1.18.0 unescape 逐分支对齐（含 \/、\uXXXX、代理对、非法转义早停）。
+func unescapedJSONStringByteLen(inner string) int64 {
+	if strings.IndexByte(inner, '\\') < 0 {
+		return int64(len(inner))
+	}
+	var length int64
+	var enc [utf8.UTFMax]byte
+	for i := 0; i < len(inner); i++ {
+		b := inner[i]
+		switch {
+		default:
+			length++
+		case b < ' ':
+			return length
+		case b == '\\':
+			i++
+			if i >= len(inner) {
+				return length
+			}
+			switch inner[i] {
+			default:
+				return length
+			case '\\', '/', 'b', 'f', 'n', 'r', 't', '"':
+				length++
+			case 'u':
+				if i+5 > len(inner) {
+					return length
+				}
+				r := gjsonHexRune4(inner[i+1:])
+				i += 5
+				if utf16.IsSurrogate(r) {
+					if len(inner[i:]) >= 6 && inner[i] == '\\' && inner[i+1] == 'u' {
+						r = utf16.DecodeRune(r, gjsonHexRune4(inner[i+2:]))
+						i += 6
+					}
+				}
+				length += int64(utf8.EncodeRune(enc[:], r))
+				i--
+			}
+		}
+	}
+	return length
+}
+
+// jsonUnescapedStringEquals 零分配判断去引号 JSON 键名经 gjson.unescape 后是否等于 target。
+func jsonUnescapedStringEquals(inner, target string) bool {
+	if strings.IndexByte(inner, '\\') < 0 {
+		return inner == target
+	}
+	pos := 0
+	var enc [utf8.UTFMax]byte
+	for i := 0; i < len(inner); i++ {
+		b := inner[i]
+		switch {
+		default:
+			if pos >= len(target) || target[pos] != b {
+				return false
+			}
+			pos++
+		case b < ' ':
+			return pos == len(target)
+		case b == '\\':
+			i++
+			if i >= len(inner) {
+				return pos == len(target)
+			}
+			var out byte
+			switch inner[i] {
+			default:
+				return pos == len(target)
+			case '\\':
+				out = '\\'
+			case '/':
+				out = '/'
+			case 'b':
+				out = '\b'
+			case 'f':
+				out = '\f'
+			case 'n':
+				out = '\n'
+			case 'r':
+				out = '\r'
+			case 't':
+				out = '\t'
+			case '"':
+				out = '"'
+			case 'u':
+				if i+5 > len(inner) {
+					return pos == len(target)
+				}
+				r := gjsonHexRune4(inner[i+1:])
+				i += 5
+				if utf16.IsSurrogate(r) {
+					if len(inner[i:]) >= 6 && inner[i] == '\\' && inner[i+1] == 'u' {
+						r = utf16.DecodeRune(r, gjsonHexRune4(inner[i+2:]))
+						i += 6
+					}
+				}
+				n := utf8.EncodeRune(enc[:], r)
+				for j := 0; j < n; j++ {
+					if pos >= len(target) || target[pos] != enc[j] {
+						return false
+					}
+					pos++
+				}
+				i--
+				continue
+			}
+			if pos >= len(target) || target[pos] != out {
+				return false
+			}
+			pos++
+		}
+	}
+	return pos == len(target)
+}
+
+// findJSONObjectFieldRaw 零分配在单个 JSON 对象字面量 objRaw 的顶层键中查找首个匹配 fieldName 的原始值切片，
+// 语义与 gjson.Get(objRaw, fieldName) 完全对齐（重复键取首个、支持转义键名），
+// 但绝不触发 gjson 对含 \/ 或 \uXXXX 长字符串的整串 unescape 堆拷贝。
+func findJSONObjectFieldRaw(objRaw, fieldName string) (string, gjson.Type, bool) {
+	i := 0
+	for i < len(objRaw) && objRaw[i] <= ' ' {
+		i++
+	}
+	if i >= len(objRaw) || objRaw[i] != '{' {
+		return "", gjson.Null, false
+	}
+	i++
+
+	for i < len(objRaw) {
+		for i < len(objRaw) && (objRaw[i] <= ' ' || objRaw[i] == ',') {
+			i++
+		}
+		if i >= len(objRaw) || objRaw[i] == '}' {
+			return "", gjson.Null, false
+		}
+		if objRaw[i] != '"' {
+			return "", gjson.Null, false
+		}
+		keyEnd, ok := scanJSONString(objRaw, i)
+		if !ok {
+			return "", gjson.Null, false
+		}
+		matched := jsonUnescapedStringEquals(objRaw[i+1:keyEnd-1], fieldName)
+		i = keyEnd
+
+		for i < len(objRaw) && objRaw[i] <= ' ' {
+			i++
+		}
+		if i >= len(objRaw) || objRaw[i] != ':' {
+			return "", gjson.Null, false
+		}
+		i++
+		for i < len(objRaw) && objRaw[i] <= ' ' {
+			i++
+		}
+		valStart := i
+		valEnd, valKind, ok := scanJSONValue(objRaw, i)
+		if !ok {
+			return "", gjson.Null, false
+		}
+		if matched {
+			return objRaw[valStart:valEnd], valKind, true
+		}
+		i = valEnd
+	}
+	return "", gjson.Null, false
+}
+
+// gjsonNumberStringLen 与 tidwall/gjson Result.String() 对 Number 类型的格式化长度完全一致。
+func gjsonNumberStringLen(raw string) int64 {
+	if len(raw) == 0 {
+		return 0
+	}
+	i := 0
+	if raw[0] == '-' {
+		i++
+	}
+	allDigits := true
+	for ; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		return int64(len(raw))
+	}
+	num, _ := strconv.ParseFloat(raw, 64)
+	var buf [64]byte
+	return int64(len(strconv.AppendFloat(buf[:0], num, 'f', -1, 64)))
+}
+
+// openAIImageB64JSONLength 零分配计算单个 data[i] JSON 对象中 b64_json 字段对应的 gjson String() 字节长度，
+// 与直接通过 gjson 取该字段后求 len(String()) 在所有 JSON 值类型与转义形态下严格等价。
+func openAIImageB64JSONLength(itemRaw string) int64 {
+	rawVal, kind, found := findJSONObjectFieldRaw(itemRaw, "b64_json")
+	if !found {
+		return 0
+	}
+	switch kind {
+	case gjson.String:
+		if len(rawVal) <= 2 {
+			return 0
+		}
+		return unescapedJSONStringByteLen(rawVal[1 : len(rawVal)-1])
+	case gjson.True:
+		return 4
+	case gjson.False:
+		return 5
+	case gjson.Null:
+		return 0
+	case gjson.JSON:
+		return int64(len(rawVal))
+	case gjson.Number:
+		return gjsonNumberStringLen(rawVal)
+	default:
+		return 0
+	}
+}
+
 // rewriteOpenAIImagesToStorageURL 把响应体里的图片转存对象存储并改写为 url。
 //
 // 返回值永远可用：任何一步失败都原样返回入参 body（降级为 base64）。
@@ -139,21 +487,37 @@ func (s *OpenAIGatewayService) rewriteOpenAIImagesToStorageURL(
 	if len(body) == 0 || !gjson.ValidBytes(body) {
 		return body
 	}
+	// 只读零拷贝视图：严格限于本函数预检阶段，不让任何基于 bodyView 的切片逃逸。
+	bodyView := unsafe.String(unsafe.SliceData(body), len(body))
+	defer runtime.KeepAlive(body)
+
 	// 只处理正常的 images 响应；错误体没有 data 数组，交给下游原样返回。
-	if !gjson.GetBytes(body, "data").IsArray() {
+	data := gjson.Get(bodyView, "data")
+	if !data.IsArray() {
 		return body
 	}
 	if limit := uploader.MaxImageBytes(); limit > 0 {
-		for _, item := range gjson.GetBytes(body, "data").Array() {
-			// base64 解码后约为原长的 3/4，这里按原长比较，偏保守。
-			if int64(len(item.Get("b64_json").String())) > limit {
-				logger.LegacyPrintf(
-					"service.openai_gateway",
-					"[OpenAI] Images url-return skipped: payload exceeds object storage limit limit=%d",
-					limit,
-				)
-				return body
+		exceeded := false
+		data.ForEach(func(_, item gjson.Result) bool {
+			if !item.IsObject() {
+				return true
 			}
+			// base64 解码后约为原长的 3/4，这里按原长比较，偏保守。
+			// 零拷贝预检：直接从 item.Raw 定位 b64_json 原始字面量并无分配计算长度，
+			// 避免 GetBytes 整数组拷贝以及含 \/ 或 \uXXXX 时的整串 unescape 堆分配。
+			if openAIImageB64JSONLength(item.Raw) > limit {
+				exceeded = true
+				return false
+			}
+			return true
+		})
+		if exceeded {
+			logger.LegacyPrintf(
+				"service.openai_gateway",
+				"[OpenAI] Images url-return skipped: payload exceeds object storage limit limit=%d",
+				limit,
+			)
+			return body
 		}
 	}
 

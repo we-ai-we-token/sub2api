@@ -556,7 +556,7 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 	allowImageGeneration := input.AllowImageGeneration || DefaultAllowImageGenerationForPlatform(platform)
 	allowBatchImageGeneration := input.AllowBatchImageGeneration && allowImageGeneration && platform == PlatformGemini
 	imageCountBilling := input.ImageCountBilling && allowImageGeneration &&
-		(platform == PlatformComposite || platform == PlatformOpenAI)
+		(platform == PlatformComposite || platform == PlatformOpenAI || platform == PlatformGemini)
 
 	// ImageUseResponsesAPI：默认为 true（走上游 Responses 生图链路），仅当显式传入 false 时改走二开 codex images 端点
 	imageUseResponsesAPI := true
@@ -892,7 +892,7 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if input.ImageCountBilling != nil {
 		group.ImageCountBilling = *input.ImageCountBilling
 	}
-	if !group.AllowImageGeneration || (group.Platform != PlatformComposite && group.Platform != PlatformOpenAI) {
+	if !group.AllowImageGeneration || (group.Platform != PlatformComposite && group.Platform != PlatformOpenAI && group.Platform != PlatformGemini) {
 		group.ImageCountBilling = false
 	}
 	if input.ImageRateIndependent != nil {

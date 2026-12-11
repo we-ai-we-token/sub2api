@@ -416,9 +416,9 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		modelName = channelMapping.MappedModel
 	}
 
-	// 生图模型（nano banana 等）额外落一行生图记录；口径与生图报表一致（gemini-%image%）。
+	// 生图模型（含 gemini-%image% 及 nano banana 2.1/3，映射前后任一命中即落库）额外落一行生图记录；口径与生图报表一致。
 	var imageGenRecord *imageGenerationRecordState
-	if service.IsGeminiImageGenerationModel(modelName) {
+	if service.IsGeminiImagesPassthroughModel(reqModel) || service.IsGeminiImagesPassthroughModel(modelName) {
 		rec := newImageGenerationRecordState(c, apiKey, service.PlatformGemini, modelName, stream, requestStart)
 		rec.endpoint = action
 		imageGenRecord = rec

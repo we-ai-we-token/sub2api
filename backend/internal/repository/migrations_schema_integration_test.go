@@ -123,6 +123,7 @@ WHERE ns.nspname = 'public'
 		"'1K'",
 		"'2K'",
 		"'4K'",
+		"'8K'",
 		"'mixed'",
 	)
 
@@ -183,6 +184,59 @@ WHERE ns.nspname = 'public'
 
 	// user_allowed_groups: created_at should be timestamptz
 	requireColumn(t, tx, "user_allowed_groups", "created_at", "timestamp with time zone", 0, false)
+
+	t.Run("usage_logs_image_billing_size_check_allows_8k_and_mixed_rejects_16k", func(t *testing.T) {
+		ctx := context.Background()
+		checkTx := testTx(t)
+
+		var convalidated bool
+		require.NoError(t, checkTx.QueryRowContext(ctx, `
+SELECT c.convalidated
+FROM pg_constraint c
+JOIN pg_class tbl ON tbl.oid = c.conrelid
+JOIN pg_namespace ns ON ns.oid = tbl.relnamespace
+WHERE ns.nspname = 'public'
+  AND tbl.relname = 'usage_logs'
+  AND c.conname = 'usage_logs_image_billing_size_check'
+`).Scan(&convalidated))
+		require.False(t, convalidated, "usage_logs_image_billing_size_check must be NOT VALID to avoid full-table scan")
+
+		var userID, apiKeyID, accountID int64
+		require.NoError(t, checkTx.QueryRowContext(ctx, `
+INSERT INTO users (email, password_hash)
+VALUES ('image-size-check-8k@example.com', 'test-password-hash')
+RETURNING id
+`).Scan(&userID))
+		require.NoError(t, checkTx.QueryRowContext(ctx, `
+INSERT INTO api_keys (user_id, key, name)
+VALUES ($1, 'sk-image-size-check-8k', 'image-size-check-8k')
+RETURNING id
+`, userID).Scan(&apiKeyID))
+		require.NoError(t, checkTx.QueryRowContext(ctx, `
+INSERT INTO accounts (name, platform, type)
+VALUES ('acc-image-size-check-8k', 'gemini', 'apikey')
+RETURNING id
+`).Scan(&accountID))
+
+		insertUsageLog := func(requestID string, imageCount int, imageSize string) error {
+			_, err := checkTx.ExecContext(ctx, `
+INSERT INTO usage_logs (user_id, api_key_id, account_id, request_id, model, billing_mode, image_count, image_size, video_count)
+VALUES ($1, $2, $3, $4, 'gemini-nano-banana-3', 'image', $5, $6, 0)
+`, userID, apiKeyID, accountID, requestID, imageCount, imageSize)
+			return err
+		}
+
+		require.NoError(t, insertUsageLog("req-image-size-8k", 1, "8K"), "usage_logs should allow image_size='8K'")
+		require.NoError(t, insertUsageLog("req-image-size-mixed", 2, "mixed"), "usage_logs should allow image_size='mixed'")
+
+		_, err := checkTx.ExecContext(ctx, "SAVEPOINT reject_invalid_image_size")
+		require.NoError(t, err)
+		err = insertUsageLog("req-image-size-16k", 1, "16K")
+		require.Error(t, err, "usage_logs should reject unsupported image_size='16K'")
+		require.ErrorContains(t, err, "usage_logs_image_billing_size_check")
+		_, err = checkTx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT reject_invalid_image_size")
+		require.NoError(t, err)
+	})
 }
 
 func TestMigrationsRunner_AuthIdentityAndPaymentSchemaStayAligned(t *testing.T) {

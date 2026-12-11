@@ -22,6 +22,7 @@ func IsGeminiImageGenerationModel(model string) bool {
 // 刻意不用 "nano-banana" 子串：AI Studio 还挂着 nano-banana / nano-banana-pro 等没验证过的名字。
 var geminiImageModelsNamedWithoutImage = map[string]struct{}{
 	"gemini-nano-banana-2.1": {},
+	"gemini-nano-banana-3":   {},
 }
 
 func isGeminiImageModelNamedWithoutImage(model string) bool {
@@ -165,23 +166,26 @@ func (s *OpenAIGatewayService) ForwardGeminiImagesPassthrough(
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	usage, imageCount, outputSizes, err := s.handleOpenAIImagesNonStreamingResponse(ctx, resp, c, account, parsed)
+	usage, imageCount, outputSizes, err := s.handleGeminiImagesNonStreamingResponse(ctx, resp, c, account, parsed)
 	if err != nil {
 		return nil, err
 	}
 	finalCount := resolveBillableImageCount(imageCount, parsed.N, imageCountBillingEnabled(getAPIKeyFromContext(c)))
-	return &OpenAIForwardResult{
-		RequestID:        resp.Header.Get("x-request-id"),
-		UpstreamHeaders:  resp.Header,
-		Usage:            usage,
-		Model:            requestModel,
-		UpstreamModel:    upstreamModel,
-		ResponseHeaders:  resp.Header.Clone(),
-		Duration:         time.Since(startTime),
-		ImageEndpoint:    true,
-		ImageCount:       finalCount,
-		ImageSize:        parsed.SizeTier,
-		ImageInputSize:   parsed.Size,
-		ImageOutputSizes: outputSizes,
-	}, nil
+	result := &OpenAIForwardResult{
+		RequestID:            resp.Header.Get("x-request-id"),
+		UpstreamHeaders:      resp.Header,
+		Usage:                usage,
+		Model:                requestModel,
+		UpstreamModel:        upstreamModel,
+		ResponseHeaders:      resp.Header.Clone(),
+		Duration:             time.Since(startTime),
+		ImageEndpoint:        true,
+		ImageCount:           finalCount,
+		ImageSize:            NormalizeGeminiImageBillingTierOrDefault(parsed.Size),
+		ImageInputSize:       parsed.Size,
+		ImageOutputSizes:     outputSizes,
+		ImageSizeByPixelArea: true,
+	}
+	ApplyOpenAIImageBillingResolution(result)
+	return result, nil
 }

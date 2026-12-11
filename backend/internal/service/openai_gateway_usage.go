@@ -891,6 +891,64 @@ func (s *OpenAIGatewayService) calculateOpenAIImageCost(
 ) *CostBreakdown {
 	decision := resolveOpenAIGroupImageBillingDecision(apiKey, result)
 	resolved := s.resolveOpenAIChannelPricing(ctx, billingModel, apiKey)
+	if result != nil && result.ImageSizeByPixelArea &&
+		result.ImageSize == ImageBillingSizeMixed && len(result.ImageSizeBreakdown) > 1 {
+		qualityBillingEnabled := isOpenAIGroupImageQualityBillingEnabled(apiKey)
+		if !qualityBillingEnabled {
+			if refreshed := s.apiKeyWithFreshGroupMediaPricing(ctx, apiKey); refreshed != apiKey {
+				apiKey = refreshed
+			}
+		}
+		groupConfig := imagePriceConfigFromAPIKey(apiKey)
+		calcSingleTier := func(tier string, count int) *CostBreakdown {
+			if resolved != nil && resolved.Source == PricingSourceGroup &&
+				(resolved.Mode == BillingModePerRequest || resolved.Mode == BillingModeImage) {
+				gid := apiKey.Group.ID
+				cost, err := s.billingService.CalculateCostUnified(CostInput{
+					Ctx: ctx, Model: billingModel, GroupID: &gid, Group: apiKey.Group,
+					RequestCount: count, SizeTier: tier,
+					RateMultiplier: multiplier, Resolver: s.resolver, Resolved: resolved,
+					ReasoningEffort: optionalStringValue(result.ReasoningEffort),
+				})
+				if err == nil {
+					return cost
+				}
+			}
+			billingTier := tier
+			if qualityBillingEnabled {
+				billingTier = decision.BillingTier
+			}
+			if !qualityBillingEnabled && apiKeyHasConfiguredImagePrice(apiKey, billingTier) {
+				return s.billingService.CalculateImageCost(billingModel, billingTier, count, groupConfig, multiplier)
+			}
+			if resolved != nil && resolved.Source == PricingSourceChannel &&
+				(resolved.Mode == BillingModePerRequest || resolved.Mode == BillingModeImage) {
+				gid := apiKey.Group.ID
+				cost, err := s.billingService.CalculateCostUnified(CostInput{
+					Ctx:             ctx,
+					Model:           billingModel,
+					GroupID:         &gid,
+					Group:           apiKey.Group,
+					RequestCount:    count,
+					SizeTier:        tier,
+					ReasoningEffort: optionalStringValue(result.ReasoningEffort),
+					RateMultiplier:  multiplier,
+					Resolver:        s.resolver,
+					Resolved:        resolved,
+				})
+				if err == nil {
+					return cost
+				}
+				logger.LegacyPrintf("service.openai_gateway", "Calculate image channel cost failed: %v", err)
+			}
+			return s.billingService.CalculateImageCost(billingModel, billingTier, count, groupConfig, multiplier)
+		}
+		plan, ok := geminiMixedImageTierCounts(result.ImageCount, result.ImageInputSize, result.ImageSizeBreakdown)
+		if !ok {
+			return calcSingleTier(highestImageTierInBreakdown(result.ImageSizeBreakdown), result.ImageCount)
+		}
+		return sumGeminiMixedImageCosts(plan, calcSingleTier)
+	}
 	// 分组逐模型的按次/按图定价是最精确的显式配置，优先于分组图片价卡（含二开质量价）。
 	if resolved != nil && resolved.Source == PricingSourceGroup &&
 		(resolved.Mode == BillingModePerRequest || resolved.Mode == BillingModeImage) {
@@ -953,7 +1011,15 @@ type openAIImageBillingDecision struct {
 func resolveOpenAIGroupImageBillingDecision(apiKey *APIKey, result *OpenAIForwardResult) openAIImageBillingDecision {
 	sizeTier := ImageBillingSize2K
 	if result != nil {
-		sizeTier = NormalizeImageBillingTierOrDefault(result.ImageSize)
+		if result.ImageSizeByPixelArea {
+			if result.ImageSize == ImageBillingSizeMixed {
+				sizeTier = ImageBillingSizeMixed
+			} else {
+				sizeTier = NormalizeGeminiImageBillingTierOrDefault(result.ImageSize)
+			}
+		} else {
+			sizeTier = NormalizeImageBillingTierOrDefault(result.ImageSize)
+		}
 	}
 	quality := ""
 	if result != nil {

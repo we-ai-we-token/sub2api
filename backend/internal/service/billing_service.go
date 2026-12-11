@@ -2199,19 +2199,31 @@ func (s *BillingService) calculatePerRequestCost(resolved *ResolvedPricing, inpu
 	}
 
 	var unitPrice float64
+	var found bool
 
-	if input.SizeTier != "" {
-		unitPrice = input.Resolver.GetRequestTierPrice(resolved, input.SizeTier)
+	if strings.TrimSpace(input.SizeTier) != "" {
+		unitPrice, found = input.Resolver.LookupRequestTierPrice(resolved, input.SizeTier)
 	}
 
-	if unitPrice == 0 {
+	if !found {
 		totalContext := input.Tokens.InputTokens + input.Tokens.CacheCreationTokens + input.Tokens.CacheReadTokens
-		unitPrice = input.Resolver.GetRequestTierPriceByContext(resolved, totalContext)
+		unitPrice, found = input.Resolver.LookupRequestTierPriceByContext(resolved, totalContext)
 	}
 
 	// 回退到默认按次价格
-	if unitPrice == 0 {
+	if !found && resolved.DefaultPerRequestPrice > 0 {
 		unitPrice = resolved.DefaultPerRequestPrice
+		found = true
+	}
+
+	// 8K 缺配且未填默认按次价时，按 4K -> 2K -> 1K 降序回落至最高已配置档位，避免 $0 漏单。
+	if !found && strings.EqualFold(strings.TrimSpace(input.SizeTier), ImageBillingSize8K) {
+		for _, fallbackTier := range []string{ImageBillingSize4K, ImageBillingSize2K, ImageBillingSize1K} {
+			if price, ok := input.Resolver.LookupRequestTierPrice(resolved, fallbackTier); ok {
+				unitPrice = price
+				break
+			}
+		}
 	}
 
 	totalCost := unitPrice * units
@@ -2714,6 +2726,9 @@ func normalizeImagePriceTierOrDefault(tier string) string {
 		// 掉到固定默认单价、绕过分组配置。
 		return ImageQualityBillingTier(quality)
 	}
+	if strings.EqualFold(strings.TrimSpace(tier), ImageBillingSize8K) {
+		return ImageBillingSize8K
+	}
 	return NormalizeImageBillingTierOrDefault(tier)
 }
 
@@ -2763,12 +2778,15 @@ func (s *BillingService) getDefaultImagePrice(model string, imageSize string) fl
 		basePrice = defaultImageGenerationPrice
 	}
 
-	// 2K 尺寸 1.5 倍，4K 尺寸翻倍
+	// 2K 尺寸 1.5 倍，4K 尺寸翻倍，8K 尺寸 6 倍（与 Google 官方 8K = 3×4K 对齐）
 	if imageSize == "2K" {
 		return basePrice * 1.5
 	}
 	if imageSize == "4K" {
 		return basePrice * 2
+	}
+	if imageSize == ImageBillingSize8K {
+		return basePrice * 6
 	}
 
 	return basePrice

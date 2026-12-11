@@ -63,13 +63,14 @@ type modelPlazaLegacyGroup struct {
 
 // modelPlazaLegacyImageTiers 生图（按次）模型的档位价格（已折算）。
 //
-// 分组按尺寸计费时填 Price1K/2K/4K；OpenAI 分组开启「质量计费」
-// （ImageQualityBilling）时改填 PriceLow/Medium/High。两组互斥，未启用的一组为空。
+// 分组按尺寸计费时填 Price1K/2K/4K（渠道显式配置时额外填 Price8K）；OpenAI 分组开启
+// 「质量计费」（ImageQualityBilling）时改填 PriceLow/Medium/High。两组互斥，未启用的一组为空。
 // 任一档位可能为空（渠道与分组都未配置）。
 type modelPlazaLegacyImageTiers struct {
 	Price1K     *float64 `json:"price_1k"`
 	Price2K     *float64 `json:"price_2k"`
 	Price4K     *float64 `json:"price_4k"`
+	Price8K     *float64 `json:"price_8k"`
 	PriceLow    *float64 `json:"price_low"`
 	PriceMedium *float64 `json:"price_medium"`
 	PriceHigh   *float64 `json:"price_high"`
@@ -423,9 +424,10 @@ func isImagePricingModeLegacy(p *service.ChannelModelPricing) bool {
 }
 
 // looksLikeImageModelLegacy 名字含 "image" 的启发式判断（覆盖 gpt-image-*、gemini-*-image 等），
+// 以及 Gemini 生图透传模型（如 gemini-nano-banana-2.1 / gemini-nano-banana-3），
 // 仅在「内置定价缺失但分组配了生图价」时用于把模型纠正为 image 模式。
 func looksLikeImageModelLegacy(name string) bool {
-	return strings.Contains(strings.ToLower(name), "image")
+	return strings.Contains(strings.ToLower(name), "image") || service.IsGeminiImagesPassthroughModel(name)
 }
 
 // modelHasPricingLegacy 判断支持模型是否带有效定价（任一价格字段非空）。
@@ -484,6 +486,7 @@ func toModelPlazaLegacyModel(
 				Price1K: resolveImageTierLegacy(p, group, "1K"),
 				Price2K: resolveImageTierLegacy(p, group, "2K"),
 				Price4K: resolveImageTierLegacy(p, group, "4K"),
+				Price8K: resolveExplicitImageTierLegacy(p, "8K"),
 			}
 		}
 	default:
@@ -541,4 +544,25 @@ func resolveImageTierLegacy(p *service.ChannelModelPricing, group *service.Group
 		}
 	}
 	return group.GetImagePrice(tier)
+}
+
+// resolveExplicitImageTierLegacy 仅从渠道显式配置的区间里按 TierLabel（大小写无关）查找单价，
+// 绝不回落到渠道 flat PerRequestPrice 或分组生图价。
+// 用于 8K 等仅在渠道显式配置时才展示的档位（保留显式 $0.0 免费档）。
+func resolveExplicitImageTierLegacy(p *service.ChannelModelPricing, tier string) *float64 {
+	if p == nil {
+		return nil
+	}
+	target := strings.TrimSpace(tier)
+	if target == "" {
+		return nil
+	}
+	for i := range p.Intervals {
+		iv := &p.Intervals[i]
+		if iv.PerRequestPrice != nil && strings.EqualFold(strings.TrimSpace(iv.TierLabel), target) {
+			v := *iv.PerRequestPrice
+			return &v
+		}
+	}
+	return nil
 }
