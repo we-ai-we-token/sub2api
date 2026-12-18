@@ -92,6 +92,13 @@ func (s *BalanceNotifyService) CheckBalanceAfterDeduction(ctx context.Context, u
 // 二开口径：去重仍走上面的迟滞周期（alerted 标记 + 15 分钟冷却，ReminderKey = cycleID），
 // 同日「充值后再跌破」照样重新提醒；deductionKey 只进日志，不参与去重。
 func (s *BalanceNotifyService) CheckBalanceAfterDeductionWithKey(ctx context.Context, user *User, oldBalance, cost float64, deductionKey string) {
+	s.checkBalanceTransitionWithKey(ctx, user, oldBalance, oldBalance-cost, deductionKey)
+}
+
+// checkBalanceTransitionWithKey alerts when the balance moved from at-or-above
+// the threshold to below it. Usage billing passes the committed post-deduction
+// balance directly, so no float re-derivation can shift either side.
+func (s *BalanceNotifyService) checkBalanceTransitionWithKey(ctx context.Context, user *User, oldBalance, newBalance float64, deductionKey string) {
 	if !s.canNotifyBalance(user) {
 		return
 	}
@@ -99,7 +106,6 @@ func (s *BalanceNotifyService) CheckBalanceAfterDeductionWithKey(ctx context.Con
 	if !ok {
 		return
 	}
-	newBalance := oldBalance - cost
 	if !crossedDownward(oldBalance, newBalance, effectiveThreshold) {
 		if oldBalance >= effectiveThreshold {
 			// Balance stayed above the threshold: the previous low-balance cycle (if any)
