@@ -615,7 +615,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	if bodyModel, _, _ := extractOpenAIRequestMetaFromBody(requestBody); strings.TrimSpace(bodyModel) != "" {
 		markModels = append(markModels, strings.TrimSpace(bodyModel))
 	}
-	safeguardHit := MarkClaudeSafeguardErrorForAccount(c, account, resp.StatusCode, body, nil, markModels...)
+	safeguardHit := markClaudeSafeguardOutsideOpenAIImages(c, account, resp.StatusCode, body, markModels...) // 二开：/v1/images 保持合并前处理，见 openai_images_claude_safeguard_fork.go
 	if !safeguardHit {
 		MarkOpenAIUpstreamSafetyEvent(c, resp.StatusCode, body, resp.Header.Get("x-request-id"))
 	}
