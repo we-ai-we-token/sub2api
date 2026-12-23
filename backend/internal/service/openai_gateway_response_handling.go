@@ -971,6 +971,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	}
 	var lastReadAt int64
 	atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
+	documentScanner.onRead = func() { atomic.StoreInt64(&lastReadAt, time.Now().UnixNano()) } // 二开：被丢弃的空心跳也刷新空闲计时
 	go func(scanBuf *sseScannerBuf64K) {
 		defer putSSEScannerBuf64K(scanBuf)
 		defer close(events)

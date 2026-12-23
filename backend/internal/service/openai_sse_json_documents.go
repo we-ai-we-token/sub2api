@@ -57,6 +57,9 @@ type openAISSEJSONDocumentScanner struct {
 	current  string
 	buffered []string
 	inEvent  bool
+	// onRead 二开：每读到一行就调用，包括下面 nextLine 里被丢弃的空心跳。空闲计时要靠它刷新，
+	// 否则只发空 data 心跳的上游在长静默期（生图常态 60–480 秒）会被误判超时。
+	onRead func()
 }
 
 func newOpenAISSEJSONDocumentScanner(scanner *bufio.Scanner) *openAISSEJSONDocumentScanner {
@@ -80,6 +83,9 @@ func (s *openAISSEJSONDocumentScanner) nextLine() (string, bool) {
 	size := 0
 	sawEmpty := false
 	for s.scanner.Scan() {
+		if s.onRead != nil {
+			s.onRead()
+		}
 		line := s.scanner.Text()
 		if !s.inEvent {
 			if line == "" && sawEmpty {
