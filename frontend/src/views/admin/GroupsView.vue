@@ -942,7 +942,7 @@
               placeholder="1"
             />
           </div>
-          <div class="grid grid-cols-3 gap-3">
+          <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
             <div
               v-for="tier in getImagePricingTiers(createForm)"
               :key="tier.key"
@@ -965,7 +965,7 @@
             <div class="mb-1 font-medium">
               {{ t(imagePricingI18nKey(createForm.platform, "finalPricePreview")) }}
             </div>
-            <div class="grid grid-cols-3 gap-2">
+            <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
               <div
                 v-for="item in createImageFinalPricePreview"
                 :key="item.label"
@@ -2606,7 +2606,7 @@
               placeholder="1"
             />
           </div>
-          <div class="grid grid-cols-3 gap-3">
+          <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
             <div
               v-for="tier in getImagePricingTiers(editForm)"
               :key="tier.key"
@@ -2629,7 +2629,7 @@
             <div class="mb-1 font-medium">
               {{ t(imagePricingI18nKey(editForm.platform, "finalPricePreview")) }}
             </div>
-            <div class="grid grid-cols-3 gap-2">
+            <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
               <div
                 v-for="item in editImageFinalPricePreview"
                 :key="item.label"
@@ -5038,6 +5038,7 @@ const createForm = reactive({
   image_price_1k: null as number | null,
   image_price_2k: null as number | null,
   image_price_4k: null as number | null,
+  image_price_8k: null as number | null,
   image_quality_billing: false,
   image_price_low: null as number | null,
   image_price_medium: null as number | null,
@@ -5414,6 +5415,7 @@ const editForm = reactive({
   image_price_1k: null as number | null,
   image_price_2k: null as number | null,
   image_price_4k: null as number | null,
+  image_price_8k: null as number | null,
   image_quality_billing: false,
   image_price_low: null as number | null,
   image_price_medium: null as number | null,
@@ -5487,6 +5489,7 @@ type ImagePricingFormState = {
   image_price_1k: number | string | null;
   image_price_2k: number | string | null;
   image_price_4k: number | string | null;
+  image_price_8k: number | string | null;
   image_quality_billing: boolean;
   image_price_low: number | string | null;
   image_price_medium: number | string | null;
@@ -5498,21 +5501,34 @@ type ImagePricingFormState = {
 };
 
 const imageSizePricingTiers = [
-  { key: "image_price_1k", label: "1K", placeholder: "0.134" },
-  { key: "image_price_2k", label: "2K", placeholder: "0.201" },
-  { key: "image_price_4k", label: "4K", placeholder: "0.268" },
+  { key: "image_price_1k", label: "1K", placeholder: "0.134", optional: false },
+  { key: "image_price_2k", label: "2K", placeholder: "0.201", optional: false },
+  { key: "image_price_4k", label: "4K", placeholder: "0.268", optional: false },
+] as const;
+
+const imageSizePricingTiersWith8K = [
+  ...imageSizePricingTiers,
+  { key: "image_price_8k", label: "8K", placeholder: "", optional: true },
 ] as const;
 
 const imageQualityPricingTiers = [
-  { key: "image_price_low", label: "low", placeholder: "0.134" },
-  { key: "image_price_medium", label: "medium", placeholder: "0.201" },
-  { key: "image_price_high", label: "high", placeholder: "0.268" },
+  { key: "image_price_low", label: "low", placeholder: "0.134", optional: false },
+  { key: "image_price_medium", label: "medium", placeholder: "0.201", optional: false },
+  { key: "image_price_high", label: "high", placeholder: "0.268", optional: false },
 ] as const;
 
-const getImagePricingTiers = (form: ImagePricingFormState) =>
-  form.platform === "openai" && form.image_quality_billing
-    ? imageQualityPricingTiers
+// OpenAI / Grok 的 /v1/images 只按 1K/2K/4K 三档计费（后端 classifyOpenAIImagesBillingTier），
+// 8K 价填了也不会生效，所以只在 Gemini 系分组展示。
+const imagePricing8KPlatforms = new Set<string>(["gemini", "antigravity", "composite"]);
+
+const getImagePricingTiers = (form: ImagePricingFormState) => {
+  if (form.platform === "openai" && form.image_quality_billing) {
+    return imageQualityPricingTiers;
+  }
+  return imagePricing8KPlatforms.has(form.platform)
+    ? imageSizePricingTiersWith8K
     : imageSizePricingTiers;
+};
 
 type VideoPricingFormState = {
   platform: GroupPlatform;
@@ -5572,14 +5588,20 @@ const buildImageFinalPricePreview = (form: ImagePricingFormState) => {
   const multiplier = form.image_rate_independent
     ? normalizePreviewNumber(form.image_rate_multiplier, 1)
     : normalizePreviewNumber(form.rate_multiplier, 1);
-  return getImagePricingTiers(form).map((tier) => {
+  return getImagePricingTiers(form).flatMap((tier) => {
+    // 8K 是可选档：没填就不展示，避免给不出 8K 图的分组多出一格「未配置」。
+    if (tier.optional && parsePreviewPrice(form[tier.key]) === null) {
+      return [];
+    }
     const basePrice = normalizePreviewNumber(form[tier.key]);
-    return {
-      label: tier.label,
-      value: basePrice > 0
-        ? formatImagePricePreview(basePrice * multiplier)
-        : t("admin.groups.imagePricing.notConfigured"),
-    };
+    return [
+      {
+        label: tier.label,
+        value: basePrice > 0
+          ? formatImagePricePreview(basePrice * multiplier)
+          : t("admin.groups.imagePricing.notConfigured"),
+      },
+    ];
   });
 };
 
@@ -5909,6 +5931,7 @@ const closeCreateModal = () => {
   createForm.image_price_1k = null;
   createForm.image_price_2k = null;
   createForm.image_price_4k = null;
+  createForm.image_price_8k = null;
   createForm.image_quality_billing = false;
   createForm.image_price_low = null;
   createForm.image_price_medium = null;
@@ -6141,6 +6164,7 @@ const handleCreateGroup = async () => {
     requestData.image_price_1k = emptyToNull(requestData.image_price_1k);
     requestData.image_price_2k = emptyToNull(requestData.image_price_2k);
     requestData.image_price_4k = emptyToNull(requestData.image_price_4k);
+    requestData.image_price_8k = emptyToNull(requestData.image_price_8k);
     requestData.image_price_low = emptyToNull(requestData.image_price_low);
     requestData.image_price_medium = emptyToNull(
       requestData.image_price_medium,
@@ -6235,6 +6259,7 @@ const handleEdit = async (group: AdminGroup) => {
   editForm.image_price_1k = group.image_price_1k;
   editForm.image_price_2k = group.image_price_2k;
   editForm.image_price_4k = group.image_price_4k;
+  editForm.image_price_8k = group.image_price_8k;
   editForm.image_quality_billing = group.image_quality_billing ?? false;
   editForm.image_price_low = group.image_price_low ?? null;
   editForm.image_price_medium = group.image_price_medium ?? null;
@@ -6535,6 +6560,7 @@ const handleUpdateGroup = async () => {
     payload.image_price_1k = emptyPriceToClear(payload.image_price_1k);
     payload.image_price_2k = emptyPriceToClear(payload.image_price_2k);
     payload.image_price_4k = emptyPriceToClear(payload.image_price_4k);
+    payload.image_price_8k = emptyPriceToClear(payload.image_price_8k);
     payload.image_price_low = emptyPriceToClear(payload.image_price_low);
     payload.image_price_medium = emptyPriceToClear(payload.image_price_medium);
     payload.image_price_high = emptyPriceToClear(payload.image_price_high);

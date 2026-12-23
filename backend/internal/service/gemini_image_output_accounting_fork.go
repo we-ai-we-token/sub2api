@@ -19,17 +19,17 @@ const (
 	geminiImageFileURIMaxUnescapeBytes    = 4096
 )
 
-type geminiImagePartKind uint8
+type geminiImagePartSource uint8
 
 const (
-	geminiImagePartInline geminiImagePartKind = 1
-	geminiImagePartFile   geminiImagePartKind = 2
+	geminiImagePartInline geminiImagePartSource = 1
+	geminiImagePartFile   geminiImagePartSource = 2
 )
 
 // geminiImageFingerprint 以固定大小结构体作为图片多重集去重键：
 // 对大 inlineData 仅采样头/中/尾各 512B 的 SHA-256 + (kind, mimeType, rawLen)，避免 40-80 MB 整串拷贝。
 type geminiImageFingerprint struct {
-	kind     geminiImagePartKind
+	kind     geminiImagePartSource
 	mimeType string
 	rawLen   int
 	digest   [sha256.Size]byte
@@ -37,7 +37,7 @@ type geminiImageFingerprint struct {
 
 type geminiObservedPartImage struct {
 	fp       geminiImageFingerprint
-	kind     geminiImagePartKind
+	kind     geminiImagePartSource
 	isRaster bool
 	rawData  string
 }
@@ -146,7 +146,7 @@ func hasNonWhitespaceRawJSONString(raw string, kind gjson.Type) bool {
 	return false
 }
 
-func buildGeminiImageFingerprint(kind geminiImagePartKind, normalizedMIME string, rawJSONString string) geminiImageFingerprint {
+func buildGeminiImageFingerprint(kind geminiImagePartSource, normalizedMIME string, rawJSONString string) geminiImageFingerprint {
 	rawContent := stripJSONQuotes(rawJSONString)
 	h := sha256.New()
 	rawLen := len(rawContent)
@@ -477,13 +477,13 @@ func (c *geminiImageOutputCounter) totalCount() int {
 		rasterTotal += n
 	}
 	if rasterTotal > 0 {
-		return rasterTotal
+		return max(rasterTotal, c.count)
 	}
 	svgTotal := 0
 	for _, n := range c.svgCounts {
 		svgTotal += n
 	}
-	return svgTotal
+	return max(svgTotal, c.count)
 }
 
 func (c *geminiImageOutputCounter) outputSizes() []string {

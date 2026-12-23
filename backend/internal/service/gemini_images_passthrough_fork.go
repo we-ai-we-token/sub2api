@@ -253,7 +253,7 @@ func collectGeminiImagesPassthroughOutputSizes(body []byte) []string {
 // 包含 thought 布尔位，确保客户端 HTTP 响应中 thought: true 草稿图与正式图互不覆盖。
 type geminiSSEMediaFingerprint struct {
 	thought  bool
-	kind     geminiImagePartKind
+	kind     geminiImagePartSource
 	mimeType string
 	dataLen  int
 	digest   [sha256.Size]byte

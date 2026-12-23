@@ -14,7 +14,7 @@ import (
 	"github.com/dgraph-io/ristretto"
 )
 
-const apiKeyAuthSnapshotVersion = 29 // v29: group force_openai_ultrafast (upstream v28) + image_return_url / require_privacy_set (fork v28)
+const apiKeyAuthSnapshotVersion = 30 // v30: group image_price_8k (upstream v29) + image_return_url / require_privacy_set (fork v29)
 
 type apiKeyAuthCacheConfig struct {
 	l1Size        int
@@ -398,6 +398,7 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 			ImagePrice1K:                    apiKey.Group.ImagePrice1K,
 			ImagePrice2K:                    apiKey.Group.ImagePrice2K,
 			ImagePrice4K:                    apiKey.Group.ImagePrice4K,
+			ImagePrice8K:                    apiKey.Group.ImagePrice8K,
 			ImageQualityBilling:             apiKey.Group.ImageQualityBilling,
 			ImagePriceLow:                   apiKey.Group.ImagePriceLow,
 			ImagePriceMedium:                apiKey.Group.ImagePriceMedium,
@@ -510,6 +511,7 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 			ImagePrice1K:                    snapshot.Group.ImagePrice1K,
 			ImagePrice2K:                    snapshot.Group.ImagePrice2K,
 			ImagePrice4K:                    snapshot.Group.ImagePrice4K,
+			ImagePrice8K:                    snapshot.Group.ImagePrice8K,
 			ImageQualityBilling:             snapshot.Group.ImageQualityBilling,
 			ImagePriceLow:                   snapshot.Group.ImagePriceLow,
 			ImagePriceMedium:                snapshot.Group.ImagePriceMedium,

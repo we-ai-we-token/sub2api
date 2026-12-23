@@ -20,6 +20,8 @@ type geminiImageOutputCounter struct {
 	svgCounts    map[geminiImageFingerprint]int
 	rasterDims   map[geminiImageFingerprint]string
 	rasterOrder  []geminiImageFingerprint
+	// count 是上游 Interactions 链路自行统计后写入的张数（recordObservedGeminiImageCount）。
+	count int
 }
 
 // beginGeminiImageOutputObservation 在每次 Forward 开头重置计数器。
@@ -93,12 +95,29 @@ func resolveGeminiImageCount(c *gin.Context, originalModel, mappedModel string) 
 	return 0
 }
 
-// countGeminiImageOutputs 统计一段 Gemini 响应 JSON 里的图片 part。
-// 同时识别 inlineData、fileData 及 SDK/中转使用的 snake_case 字段，复用请求级观测口径。
-//
-//nolint:unused // 供 //go:build unit 测试调用
+// countGeminiImageOutputs 统计一段 Gemini 响应 JSON 里的可计费图片产出数，跳过 thought=true 的思考中间帧。
+// 二开：复用请求级观测口径（指纹去重 + 栅格优先、纯 SVG 才按 SVG 计），上游 Interactions 链路兜底也走这里。
 func countGeminiImageOutputs(payload []byte) int {
 	var counter geminiImageOutputCounter
 	counter.observePayload(payload, false)
 	return counter.totalCount()
+}
+
+// geminiImagePartKind 及下面的 MIME 分类与上游一致，供 Interactions 链路（gemini_interactions_service.go）使用。
+type geminiImagePartKind uint8
+
+const (
+	geminiImagePartNone geminiImagePartKind = iota
+	geminiImagePartRaster
+	geminiImagePartSVG
+)
+
+func geminiImageKindForMIME(mimeType string) geminiImagePartKind {
+	if isGeminiInlineImageMIMEType(mimeType) {
+		return geminiImagePartRaster
+	}
+	if mimeType == "image/svg+xml" {
+		return geminiImagePartSVG
+	}
+	return geminiImagePartNone
 }

@@ -503,6 +503,33 @@ func (_u *GroupUpdate) ClearImagePrice4k() *GroupUpdate {
 	return _u
 }
 
+// SetImagePrice8k sets the "image_price_8k" field.
+func (_u *GroupUpdate) SetImagePrice8k(v float64) *GroupUpdate {
+	_u.mutation.ResetImagePrice8k()
+	_u.mutation.SetImagePrice8k(v)
+	return _u
+}
+
+// SetNillableImagePrice8k sets the "image_price_8k" field if the given value is not nil.
+func (_u *GroupUpdate) SetNillableImagePrice8k(v *float64) *GroupUpdate {
+	if v != nil {
+		_u.SetImagePrice8k(*v)
+	}
+	return _u
+}
+
+// AddImagePrice8k adds value to the "image_price_8k" field.
+func (_u *GroupUpdate) AddImagePrice8k(v float64) *GroupUpdate {
+	_u.mutation.AddImagePrice8k(v)
+	return _u
+}
+
+// ClearImagePrice8k clears the value of the "image_price_8k" field.
+func (_u *GroupUpdate) ClearImagePrice8k() *GroupUpdate {
+	_u.mutation.ClearImagePrice8k()
+	return _u
+}
+
 // SetImageQualityBilling sets the "image_quality_billing" field.
 func (_u *GroupUpdate) SetImageQualityBilling(v bool) *GroupUpdate {
 	_u.mutation.SetImageQualityBilling(v)
@@ -1855,6 +1882,15 @@ func (_u *GroupUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	if _u.mutation.ImagePrice4kCleared() {
 		_spec.ClearField(group.FieldImagePrice4k, field.TypeFloat64)
 	}
+	if value, ok := _u.mutation.ImagePrice8k(); ok {
+		_spec.SetField(group.FieldImagePrice8k, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedImagePrice8k(); ok {
+		_spec.AddField(group.FieldImagePrice8k, field.TypeFloat64, value)
+	}
+	if _u.mutation.ImagePrice8kCleared() {
+		_spec.ClearField(group.FieldImagePrice8k, field.TypeFloat64)
+	}
 	if value, ok := _u.mutation.ImageQualityBilling(); ok {
 		_spec.SetField(group.FieldImageQualityBilling, field.TypeBool, value)
 	}
@@ -2896,6 +2932,33 @@ func (_u *GroupUpdateOne) AddImagePrice4k(v float64) *GroupUpdateOne {
 // ClearImagePrice4k clears the value of the "image_price_4k" field.
 func (_u *GroupUpdateOne) ClearImagePrice4k() *GroupUpdateOne {
 	_u.mutation.ClearImagePrice4k()
+	return _u
+}
+
+// SetImagePrice8k sets the "image_price_8k" field.
+func (_u *GroupUpdateOne) SetImagePrice8k(v float64) *GroupUpdateOne {
+	_u.mutation.ResetImagePrice8k()
+	_u.mutation.SetImagePrice8k(v)
+	return _u
+}
+
+// SetNillableImagePrice8k sets the "image_price_8k" field if the given value is not nil.
+func (_u *GroupUpdateOne) SetNillableImagePrice8k(v *float64) *GroupUpdateOne {
+	if v != nil {
+		_u.SetImagePrice8k(*v)
+	}
+	return _u
+}
+
+// AddImagePrice8k adds value to the "image_price_8k" field.
+func (_u *GroupUpdateOne) AddImagePrice8k(v float64) *GroupUpdateOne {
+	_u.mutation.AddImagePrice8k(v)
+	return _u
+}
+
+// ClearImagePrice8k clears the value of the "image_price_8k" field.
+func (_u *GroupUpdateOne) ClearImagePrice8k() *GroupUpdateOne {
+	_u.mutation.ClearImagePrice8k()
 	return _u
 }
 
@@ -4280,6 +4343,15 @@ func (_u *GroupUpdateOne) sqlSave(ctx context.Context) (_node *Group, err error)
 	}
 	if _u.mutation.ImagePrice4kCleared() {
 		_spec.ClearField(group.FieldImagePrice4k, field.TypeFloat64)
+	}
+	if value, ok := _u.mutation.ImagePrice8k(); ok {
+		_spec.SetField(group.FieldImagePrice8k, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedImagePrice8k(); ok {
+		_spec.AddField(group.FieldImagePrice8k, field.TypeFloat64, value)
+	}
+	if _u.mutation.ImagePrice8kCleared() {
+		_spec.ClearField(group.FieldImagePrice8k, field.TypeFloat64)
 	}
 	if value, ok := _u.mutation.ImageQualityBilling(); ok {
 		_spec.SetField(group.FieldImageQualityBilling, field.TypeBool, value)

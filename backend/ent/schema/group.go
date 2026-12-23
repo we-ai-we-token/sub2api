@@ -131,6 +131,10 @@ func (Group) Fields() []ent.Field {
 			Optional().
 			Nillable().
 			SchemaType(map[string]string{dialect.Postgres: "decimal(20,8)"}),
+		field.Float("image_price_8k").
+			Optional().
+			Nillable().
+			SchemaType(map[string]string{dialect.Postgres: "decimal(20,8)"}),
 		field.Bool("image_quality_billing").
 			Default(false).
 			Comment("OpenAI image billing mode: false uses size tiers, true uses usage quality tiers"),

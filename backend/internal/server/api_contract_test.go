@@ -368,6 +368,7 @@ func TestAPIContracts(t *testing.T) {
 						"image_price_1k": null,
 						"image_price_2k": null,
 						"image_price_4k": null,
+						"image_price_8k": null,
 						"image_quality_billing": false,
 						"image_price_low": null,
 						"image_price_medium": null,
