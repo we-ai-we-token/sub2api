@@ -486,7 +486,7 @@ func toModelPlazaLegacyModel(
 				Price1K: resolveImageTierLegacy(p, group, "1K"),
 				Price2K: resolveImageTierLegacy(p, group, "2K"),
 				Price4K: resolveImageTierLegacy(p, group, "4K"),
-				Price8K: resolveExplicitImageTierLegacy(p, "8K"),
+				Price8K: resolveImageTier8KLegacy(p, group),
 			}
 		}
 	default:
@@ -544,6 +544,16 @@ func resolveImageTierLegacy(p *service.ChannelModelPricing, group *service.Group
 		}
 	}
 	return group.GetImagePrice(tier)
+}
+
+// resolveImageTier8KLegacy 解析 8K 档单价：分组 image_price_8k（上游 v0.2.31 起）优先于渠道显式 8K 区间，
+// 与实际计费顺序一致；两处都没配就不展示，不回落到渠道 flat 价。
+func resolveImageTier8KLegacy(p *service.ChannelModelPricing, group *service.Group) *float64 {
+	if group != nil && group.ImagePrice8K != nil {
+		v := *group.ImagePrice8K
+		return &v
+	}
+	return resolveExplicitImageTierLegacy(p, "8K")
 }
 
 // resolveExplicitImageTierLegacy 仅从渠道显式配置的区间里按 TierLabel（大小写无关）查找单价，

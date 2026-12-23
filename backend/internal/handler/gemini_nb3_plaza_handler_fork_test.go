@@ -206,6 +206,26 @@ func TestGeminiNB3_ModelPlazaLegacy_8KStrictExplicitAndZeroPrice(t *testing.T) {
 		require.Contains(t, string(raw), `"price_8k":null`)
 	})
 
+	// 上游 v0.2.31 起分组有 image_price_8k，且计费时优先于渠道 8K 区间；广场要展示实收的那个价。
+	t.Run("group image_price_8k wins over channel 8K interval and shows without one", func(t *testing.T) {
+		withInterval := &service.ChannelModelPricing{
+			BillingMode: service.BillingModeImage,
+			Intervals:   []service.PricingInterval{{TierLabel: "8K", PerRequestPrice: nb3PlazaHandlerFloatPtr(0.35)}},
+		}
+		flatOnly := &service.ChannelModelPricing{
+			BillingMode:     service.BillingModeImage,
+			PerRequestPrice: nb3PlazaHandlerFloatPtr(0.10),
+		}
+		group := &service.Group{ID: 33, Platform: service.PlatformGemini, ImagePrice8K: nb3PlazaHandlerFloatPtr(0.30)}
+		for _, p := range []*service.ChannelModelPricing{withInterval, flatOnly} {
+			m := toModelPlazaLegacyModel(service.SupportedModel{Name: "gemini-nano-banana-3", Platform: service.PlatformGemini, Pricing: p}, group)
+			require.NotNil(t, m.ImageTiers.Price8K)
+			require.InDelta(t, 0.30, *m.ImageTiers.Price8K, 1e-9)
+			*m.ImageTiers.Price8K = 9.99
+			require.InDelta(t, 0.30, *group.ImagePrice8K, 1e-9, "returned pointer must be cloned from the group")
+		}
+	})
+
 	t.Run("looksLikeImageModelLegacy recognizes gemini-nano-banana-2.1 and gemini-nano-banana-3", func(t *testing.T) {
 		require.True(t, looksLikeImageModelLegacy("gemini-nano-banana-2.1"))
 		require.True(t, looksLikeImageModelLegacy("gemini-nano-banana-3"))
