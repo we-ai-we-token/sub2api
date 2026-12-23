@@ -188,7 +188,7 @@ func ApplyOpenAIImageBillingResolution(result *OpenAIForwardResult) {
 	if result.ImageSizeByPixelArea {
 		resolved = resolveGeminiImageBillingSize(inputSize, outputSizes)
 	} else {
-		resolved = ResolveImageBillingSize(inputSize, outputSizes)
+		resolved = resolveOpenAIImagesBillingSize(inputSize, outputSizes)
 	}
 	applyImageBillingResolution(
 		&result.ImageSize,

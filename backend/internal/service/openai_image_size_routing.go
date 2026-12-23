@@ -198,7 +198,7 @@ func openAIImageSizeRoutingUsesPreference(ctx context.Context) bool {
 	if !ok {
 		return false
 	}
-	_, explicit := ClassifyImageBillingTier(size)
+	_, explicit := classifyOpenAIImagesBillingTier(size)
 	return !explicit
 }
 
@@ -243,7 +243,7 @@ func selectOpenAIAccountByImageSizePasses(ctx context.Context, selectFn openAIAc
 	if !ok {
 		return selectFn(ctx)
 	}
-	if tier, explicit := ClassifyImageBillingTier(size); explicit {
+	if tier, explicit := classifyOpenAIImagesBillingTier(size); explicit {
 		return selectFn(context.WithValue(ctx, openAIImageSizePassCtxKey{}, &openAIImageSizePass{tier: tier}))
 	}
 	start := time.Now()
@@ -298,7 +298,7 @@ func (s *OpenAIGatewayService) OpenAIImageSizeTierUnsupported(
 	requiredCapability OpenAIEndpointCapability,
 	requiredImageCapability OpenAIImagesCapability,
 ) (string, bool) {
-	tier, ok := ClassifyImageBillingTier(size)
+	tier, ok := classifyOpenAIImagesBillingTier(size)
 	if !ok || s == nil || s.accountRepo == nil {
 		return "", false
 	}
