@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
+	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
 
@@ -505,4 +506,26 @@ func (c *geminiImageOutputCounter) outputSizes() []string {
 		}
 	}
 	return sizes
+}
+
+// isGeminiImageCountFallbackModel 等价于 v0.2.30 的 isImageGenerationModel：「名字像生图模型就兜底按 1 张
+// 计费」只对这些模型生效。
+//
+// 上游 v0.2.31（cc46dee39）把 gemini-nano-banana-3 加进了 isImageGenerationModel，兜底随之对它生效：
+// 安全拦截、纯文本回复这类 200 但没有图的响应会被收一张图的钱。二开对 NB3 只按实际出图数计费
+// （设计文档 2026-12-11 §2.3：有图按图算，0 图不按图扣费）。
+func isGeminiImageCountFallbackModel(model string) bool {
+	return isImageGenerationModel(model) && !isGeminiNanoBanana3Model(model)
+}
+
+// resolveGeminiGenerateContentImageCount 是 /v1beta generateContent 与 /v1/messages 的张数口径，与
+// resolveGeminiImageCount 只差上面的兜底名单。上游新增的 Interactions 链路直接用 resolveGeminiImageCount。
+func resolveGeminiGenerateContentImageCount(c *gin.Context, originalModel, mappedModel string) int {
+	if observed := observedGeminiImageOutputs(c); observed > 0 {
+		return observed
+	}
+	if isGeminiImageCountFallbackModel(originalModel) || isGeminiImageCountFallbackModel(mappedModel) {
+		return 1
+	}
+	return 0
 }
