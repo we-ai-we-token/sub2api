@@ -258,6 +258,12 @@ const findCheckboxByLabel = (container: ReturnType<ReturnType<typeof mountView>[
   return label ? label.find('input[type="checkbox"]') : null;
 };
 
+const imagePriceLabels = (container: ReturnType<ReturnType<typeof mountView>["get"]>) =>
+  container
+    .findAll("label.input-label")
+    .map((el) => el.text())
+    .filter((text) => /^(1K|2K|4K|8K|low|medium|high) \(\$\)$/.test(text));
+
 describe("GroupsView gemini image_count_billing support", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -487,5 +493,86 @@ describe("GroupsView gemini image_count_billing support", () => {
     });
 
     wrapper.unmount();
+  });
+
+  // 上游 v0.2.31 加了分组 8K 价；二开的 OpenAI / Grok 生图仍按 1K/2K/4K 三档计费，填了 8K 也不生效，
+  // 所以 8K 输入框只给 Gemini 系分组，且不能混进质量档。
+  it.each([
+    ["gemini", ["1K ($)", "2K ($)", "4K ($)", "8K ($)"]],
+    ["composite", ["1K ($)", "2K ($)", "4K ($)", "8K ($)"]],
+    ["openai", ["1K ($)", "2K ($)", "4K ($)"]],
+    ["grok", ["1K ($)", "2K ($)", "4K ($)"]],
+  ])("shows the image price tiers that %s groups are actually billed by", async (platform, labels) => {
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('[data-tour="groups-create-btn"]').trigger("click");
+    await flushPromises();
+
+    const createForm = wrapper.get("#create-group-form");
+    await createForm.get('[data-tour="group-form-platform"]').setValue(platform);
+    await flushPromises();
+
+    expect(imagePriceLabels(createForm)).toEqual(labels);
+    wrapper.unmount();
+  });
+
+  it("replaces size tiers with quality tiers for OpenAI quality billing without leaking 8K", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('[data-tour="groups-create-btn"]').trigger("click");
+    await flushPromises();
+
+    const createForm = wrapper.get("#create-group-form");
+    await createForm.get('[data-tour="group-form-platform"]').setValue("openai");
+    await flushPromises();
+    await findCheckboxByLabel(createForm, "admin.groups.imagePricing.qualityBilling")!.setValue(true);
+    await flushPromises();
+
+    expect(imagePriceLabels(createForm)).toEqual(["low ($)", "medium ($)", "high ($)"]);
+    wrapper.unmount();
+  });
+
+  it("submits the 8K price and sends a cleared 8K input as null", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('[data-tour="groups-create-btn"]').trigger("click");
+    await flushPromises();
+
+    const createForm = wrapper.get("#create-group-form");
+    await createForm.get('[data-tour="group-form-name"]').setValue("Gemini NB3 8K");
+    await createForm.get('[data-tour="group-form-platform"]').setValue("gemini");
+    await flushPromises();
+    const input8K = createForm
+      .findAll("label.input-label")
+      .find((el) => el.text() === "8K ($)")!
+      .element.parentElement!.querySelector("input")!;
+
+    input8K.value = "0.35";
+    input8K.dispatchEvent(new Event("input"));
+    await createForm.trigger("submit");
+    await flushPromises();
+    expect(createGroup.mock.calls[0][0]).toMatchObject({ image_price_8k: 0.35 });
+
+    wrapper.unmount();
+    createGroup.mockClear();
+
+    const second = mountView();
+    await flushPromises();
+    await second.get('[data-tour="groups-create-btn"]').trigger("click");
+    await flushPromises();
+    const form = second.get("#create-group-form");
+    await form.get('[data-tour="group-form-name"]').setValue("Gemini NB3 cleared");
+    await form.get('[data-tour="group-form-platform"]').setValue("gemini");
+    await flushPromises();
+    const cleared = form
+      .findAll("label.input-label")
+      .find((el) => el.text() === "8K ($)")!
+      .element.parentElement!.querySelector("input")!;
+    cleared.value = "";
+    cleared.dispatchEvent(new Event("input"));
+    await form.trigger("submit");
+    await flushPromises();
+    expect(createGroup.mock.calls[0][0].image_price_8k).toBeNull();
+    second.unmount();
   });
 });

@@ -98,7 +98,9 @@ func TestGeminiNB3_ModelAllowlistIncludesNanoBanana3(t *testing.T) {
 
 	// 不碰旧判据与上游共享谓词
 	require.False(t, IsGeminiImageGenerationModel("gemini-nano-banana-3"))
-	require.False(t, isImageGenerationModel("gemini-nano-banana-3"))
+	// 上游 v0.2.31 起 isImageGenerationModel 认 NB3；「0 图兜底按 1 张计费」由 isGeminiImageCountFallbackModel 排除。
+	require.True(t, isImageGenerationModel("gemini-nano-banana-3"))
+	require.False(t, isGeminiImageCountFallbackModel("gemini-nano-banana-3"))
 	require.False(t, isOpenAIImageGenerationModel("gemini-nano-banana-3"))
 }
 
@@ -1268,7 +1270,7 @@ func TestGeminiNB3_ForwardNative_AntigravityAPIKeyIsolated(t *testing.T) {
 		},
 	}
 
-	t.Run("Antigravity API Key with imageSize=8K and 256x256 PNG preserves pre-change 2K fallback and skips pixel-area billing", func(t *testing.T) {
+	t.Run("Antigravity API Key with imageSize=8K and 256x256 PNG follows upstream input tier and skips pixel-area billing", func(t *testing.T) {
 		png256 := encodeNB3MinimalPNGHeader(256, 256, []byte("ag-small"))
 		respBody := fmt.Sprintf(
 			`{"candidates":[{"content":{"role":"model","parts":[{"inlineData":{"mimeType":"image/png","data":"%s"}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":100}}`,
@@ -1283,7 +1285,7 @@ func TestGeminiNB3_ForwardNative_AntigravityAPIKeyIsolated(t *testing.T) {
 		require.NotNil(t, result)
 		require.Equal(t, http.StatusOK, rec.Code)
 		require.Equal(t, 1, result.ImageCount)
-		require.Equal(t, ImageBillingSize2K, result.ImageSize, "Antigravity 必须沿用 normalizeOpenAIImageSizeTier（8K -> 2K），不走 Gemini 8K/像素面积口径")
+		require.Equal(t, ImageBillingSize8K, result.ImageSize, "Antigravity 沿用上游 normalizeOpenAIImageSizeTier（v0.2.31 起认 8K），不走像素面积口径")
 		require.Equal(t, "8K", result.ImageInputSize)
 		require.False(t, result.ImageSizeByPixelArea)
 		require.Nil(t, result.ImageOutputSizes)

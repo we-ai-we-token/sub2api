@@ -238,7 +238,7 @@ func TestGeminiNB3_InflightEstimate_DefaultAndImageBranches(t *testing.T) {
 		require.InDelta(t, 0.25, estDef, 1e-9, "渠道缺配 8K 且配了 DefaultPerRequestPrice 时使用默认价")
 	})
 
-	// 4. 无渠道定价且无分组平铺价：ImageAllow8K=true 时 8K 回落 6x 默认价，2K/空保持 2x 默认价（不被 8K 拉高）
+	// 4. 无渠道定价且无分组平铺价：ImageAllow8K=true 时 8K 按 NB3 内置价，2K/空按 4K 价（不被 8K 拉高）
 	t.Run("no_channel_default_fallback_8k_vs_2k", func(t *testing.T) {
 		groupID := int64(613)
 		model := "gemini-nano-banana-3"
@@ -258,7 +258,7 @@ func TestGeminiNB3_InflightEstimate_DefaultAndImageBranches(t *testing.T) {
 			ImageAllow8K: true,
 		})
 		require.True(t, priced)
-		require.InDelta(t, defaultImageGenerationPrice*6, est8K, 1e-9, "无渠道配置时显式 8K 受 6x 默认价兜底")
+		require.InDelta(t, 0.3402, est8K, 1e-9, "无渠道配置时显式 8K 按 NB3 内置官方价兜底")
 
 		estEmpty, priced := svc.EstimateInflightReservation(ctx, apiKey, InflightEstimateRequest{
 			Model:        model,
@@ -268,7 +268,7 @@ func TestGeminiNB3_InflightEstimate_DefaultAndImageBranches(t *testing.T) {
 			ImageAllow8K: true,
 		})
 		require.True(t, priced)
-		require.InDelta(t, defaultImageGenerationPrice*2, estEmpty, 1e-9, "无渠道配置且省略尺寸时保持 4K 2x 默认价，不被 8K 拉高")
+		require.InDelta(t, 0.1130, estEmpty, 1e-9, "无渠道配置且省略尺寸时按 NB3 的 4K 价估，不被 8K 拉高")
 	})
 
 	// 5. OpenAI /v1/images/*（ImageAllow8K: false）：渠道 4K=0.05 仍取 max(0.05, defaultImageGenerationPrice*2)，与改前 100% 一致
@@ -517,7 +517,8 @@ func TestGeminiNB3_ForkHookAnchorsPinned(t *testing.T) {
 		"ApplyOpenAIImageBillingResolution 与 ApplyForwardImageBillingResolution 均须分流 Gemini 面积解析器")
 
 	groupSrc := readSrc("group.go")
-	require.Contains(t, groupSrc, "case ImageBillingSize8K, ImageBillingSizeMixed:")
+	require.Contains(t, groupSrc, "case \"8K\":\n\t\treturn g.ImagePrice8K")
+	require.Contains(t, groupSrc, "case ImageBillingSizeMixed:")
 
 	resolverSrc := readSrc("model_pricing_resolver.go")
 	require.Contains(t, resolverSrc, "func (r *ModelPricingResolver) LookupRequestTierPrice(")
@@ -839,7 +840,7 @@ func TestGeminiNB3_InflightEstimate_ChannelAliasPreservesOnlyConfiguredGuard(t *
 		})
 	}
 
-	// 渠道仅配置别名映射、所有候选均无按次渠道定价且分组平铺价为 nil 时，仍回落默认图价（8K=6x, 非8K=2x）
+	// 渠道仅配置别名映射、所有候选均无按次渠道定价且分组平铺价为 nil 时，仍回落默认图价（8K=4x, 非8K=2x；别名不是 NB3 名字，取两者较高）
 	t.Run("alias_without_channel_pricing_still_falls_back_to_default", func(t *testing.T) {
 		groupID := int64(632)
 		ch := Channel{
@@ -867,7 +868,7 @@ func TestGeminiNB3_InflightEstimate_ChannelAliasPreservesOnlyConfiguredGuard(t *
 			ImageAllow8K: true,
 		})
 		require.True(t, priced)
-		require.InDelta(t, defaultImageGenerationPrice*6, est8K, 1e-9)
+		require.InDelta(t, defaultImageGenerationPrice*4, est8K, 1e-9)
 
 		est1K, priced := svc.EstimateInflightReservation(ctx, apiKey, InflightEstimateRequest{
 			Model:        "nb3-alias",

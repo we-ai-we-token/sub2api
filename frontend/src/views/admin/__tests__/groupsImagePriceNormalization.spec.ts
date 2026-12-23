@@ -6,7 +6,8 @@ import { describe, expect, it } from "vitest";
 // 更新走 emptyPriceToClear（"" | null → -1）。清单是手写的，新增一档价格时很容易漏，
 // 而漏掉的后果是清空该输入框后 v-model.number 提交 ""，后端 *float64 绑定直接 400。
 // 二开的质量分级价（low/medium/high）就是这么漏掉的，所以这里直接读源码做断言：
-// 只要 imageSizePricingTiers / imageQualityPricingTiers 里出现新 key，两段清单都必须跟上。
+// 只要 imageSizePricingTiers / imageSizePricingTiersWith8K / imageQualityPricingTiers 里出现新 key，
+// 两段清单都必须跟上。
 const source = readFileSync(
   resolve(process.cwd(), "src/views/admin/GroupsView.vue"),
   "utf-8",
@@ -34,6 +35,7 @@ const normalizedBy = (helper: string): Set<string> =>
 describe("GroupsView 图片价格归一化清单", () => {
   const priceKeys = [
     ...tierKeys("imageSizePricingTiers"),
+    ...tierKeys("imageSizePricingTiersWith8K"),
     ...tierKeys("imageQualityPricingTiers"),
   ];
 

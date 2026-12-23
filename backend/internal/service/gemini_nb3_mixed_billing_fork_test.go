@@ -224,8 +224,8 @@ func TestGeminiNB3_GatewayCalculateImageCost_8KAndMixedAndTokenMode(t *testing.T
 		require.InDelta(t, 0.36, cost6x2K.TotalCost, 1e-12)
 		require.InDelta(t, 0.36, cost6x2K.ActualCost, 1e-12)
 
-		// Non-pixel-area path stays on legacy 3-tier classifier ("8K" -> "2K").
-		costLegacy := svc.calculateRecordUsageCost(
+		// Non-pixel-area results (Interactions / Antigravity) use the shared classifier, 8K-aware since upstream v0.2.31.
+		costShared := svc.calculateRecordUsageCost(
 			context.Background(),
 			&ForwardResult{
 				Model:                model,
@@ -235,7 +235,7 @@ func TestGeminiNB3_GatewayCalculateImageCost_8KAndMixedAndTokenMode(t *testing.T
 			},
 			apiKey, model, 1.0, 1.0, time.Time{},
 		)
-		require.InDelta(t, 0.06, costLegacy.TotalCost, 1e-12)
+		require.InDelta(t, 0.35, costShared.TotalCost, 1e-12)
 	})
 
 	t.Run("mixed tiers 2K+4K sums per tier", func(t *testing.T) {
@@ -598,7 +598,7 @@ func TestGeminiNB3_GatewayCalculateImageCost_8KAndMixedAndTokenMode(t *testing.T
 		require.Equal(t, string(BillingModeToken), costRemUnconfigured.BillingMode)
 		require.InDelta(t, expectedSingleTokenCost, costRemUnconfigured.TotalCost, 1e-12)
 
-		// 5) ImageCountBilling=true -> bills per image tier (2K group flat $0.05 + 8K default 6x).
+		// 5) ImageCountBilling=true -> bills per image tier (2K group flat $0.05 + 8K built-in NB3 price).
 		apiKeyForcePerImage := &APIKey{
 			GroupID: i64p(groupID),
 			Group: &Group{
@@ -614,10 +614,10 @@ func TestGeminiNB3_GatewayCalculateImageCost_8KAndMixedAndTokenMode(t *testing.T
 			apiKeyForcePerImage, model, 1.0, 1.0, time.Time{},
 		)
 		require.Equal(t, string(BillingModeImage), costForce.BillingMode)
-		require.InDelta(t, g2+defaultImageGenerationPrice*6, costForce.TotalCost, 1e-12)
+		require.InDelta(t, g2+0.3402, costForce.TotalCost, 1e-12)
 	})
 
-	t.Run("no channel or group pricing falls back to default tier prices (1.5x + 6x)", func(t *testing.T) {
+	t.Run("no channel or group pricing falls back to built-in NB3 tier prices", func(t *testing.T) {
 		svc := &GatewayService{
 			billingService: NewBillingService(&config.Config{}, nil),
 		}
@@ -638,7 +638,7 @@ func TestGeminiNB3_GatewayCalculateImageCost_8KAndMixedAndTokenMode(t *testing.T
 			apiKey, model, 1.0, 1.0, time.Time{},
 		)
 		require.Equal(t, string(BillingModeImage), cost.BillingMode)
-		require.InDelta(t, defaultImageGenerationPrice*1.5+defaultImageGenerationPrice*6, cost.TotalCost, 1e-12)
+		require.InDelta(t, 0.0504+0.3402, cost.TotalCost, 1e-12)
 	})
 }
 
@@ -946,7 +946,7 @@ func TestGeminiNB3_OpenAIGatewayCalculateImageCost_GeminiMixedAndOpenAIUntouched
 		require.Equal(t, string(BillingModeImage), *usageRepoCount.lastLog.BillingMode)
 		require.NotNil(t, usageRepoCount.lastLog.BillingTier)
 		require.Equal(t, ImageBillingSizeMixed, *usageRepoCount.lastLog.BillingTier)
-		require.InDelta(t, g2+defaultImageGenerationPrice*6, usageRepoCount.lastLog.TotalCost, 1e-12)
+		require.InDelta(t, g2+0.3402, usageRepoCount.lastLog.TotalCost, 1e-12)
 	})
 
 	t.Run("OpenAI non-pixel-area mixed sizes remain 100% untouched (highest tier x count)", func(t *testing.T) {

@@ -8,25 +8,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestGeminiNB3_SharedClassifierUntouchedFor8K(t *testing.T) {
-	tier, ok := ClassifyImageBillingTier("8K")
-	require.False(t, ok)
-	require.Equal(t, "", tier)
-
-	tier, ok = ClassifyImageBillingTier("8k")
-	require.False(t, ok)
-	require.Equal(t, "", tier)
-
-	require.Equal(t, ImageBillingSize2K, NormalizeImageBillingTierOrDefault("8K"))
-
-	tier, ok = ClassifyImageBillingTier("8192x8192")
-	require.True(t, ok)
-	require.Equal(t, ImageBillingSize4K, tier)
-
-	// Shared ResolveImageBillingSize keeps 3-tier highest-tier semantics untouched.
+// 上游 v0.2.31 起共享分档函数认 8K（Interactions 链路依赖）。OpenAI / Grok 的 /v1/images 不跟，
+// 见 openai_images_size_tier_fork_test.go。
+func TestGeminiNB3_SharedClassifierFollowsUpstream8K(t *testing.T) {
+	for _, size := range []string{"8K", "8k", "8192x8192", "10880x6120"} {
+		tier, ok := ClassifyImageBillingTier(size)
+		require.True(t, ok, size)
+		require.Equal(t, ImageBillingSize8K, tier, size)
+	}
 	res := ResolveImageBillingSize("8K", nil)
-	require.Equal(t, ImageBillingSize2K, res.BillingSize)
-	require.Equal(t, ImageSizeSourceDefault, res.Source)
+	require.Equal(t, ImageBillingSize8K, res.BillingSize)
+	require.Equal(t, ImageSizeSourceInput, res.Source)
 
 	mixed := ResolveImageBillingSize("1024x1024", []string{"1024x1024", "3840x2160"})
 	require.Equal(t, ImageBillingSize4K, mixed.BillingSize)
@@ -572,21 +564,31 @@ func TestGeminiNB3_CalculatePerRequestCost_8KLookupAndSafeFallback(t *testing.T)
 	})
 }
 
-func TestGeminiNB3_GetDefaultImagePrice_8KIs6x(t *testing.T) {
+// 上游 v0.2.31 给 NB3 内置了官方价表，8K 恰好是 4K 的 3 倍（二开原来的通用 6x 就是为了凑这个比例），
+// 通用兜底倍率随之跟上游取 4x，只剩非 NB3 的模型名（如渠道别名）会用到。
+func TestGeminiNB3_DefaultImagePriceFollowsUpstreamTable(t *testing.T) {
 	bs := &BillingService{}
 
-	cost := bs.CalculateImageCost("gemini-nano-banana-3", ImageBillingSize8K, 1, nil, 1.0)
-	require.InDelta(t, defaultImageGenerationPrice*6, cost.TotalCost, 1e-12)
-	require.InDelta(t, defaultImageGenerationPrice*6, cost.ActualCost, 1e-12)
+	for size, want := range map[string]float64{
+		ImageBillingSize1K: 0.0336,
+		ImageBillingSize2K: 0.0504,
+		ImageBillingSize4K: 0.1130,
+		ImageBillingSize8K: 0.3402,
+		"8k":               0.3402,
+	} {
+		cost := bs.CalculateImageCost("gemini-nano-banana-3", size, 1, nil, 1.0)
+		require.InDelta(t, want, cost.TotalCost, 1e-12, size)
+		require.InDelta(t, want, cost.ActualCost, 1e-12, size)
+	}
+	require.InDelta(t, defaultImageGenerationPrice*4,
+		bs.CalculateImageCost("nb3-alias", ImageBillingSize8K, 1, nil, 1.0).TotalCost, 1e-12)
 
-	costLower := bs.CalculateImageCost("gemini-nano-banana-3", "8k", 1, nil, 1.0)
-	require.InDelta(t, defaultImageGenerationPrice*6, costLower.TotalCost, 1e-12)
-
-	p1, p2, p4 := 0.04, 0.06, 0.12
-	costWithGroupFlat := bs.CalculateImageCost("gemini-nano-banana-3", ImageBillingSize8K, 1, &ImagePriceConfig{
-		Price1K: &p1,
-		Price2K: &p2,
-		Price4K: &p4,
-	}, 1.0)
-	require.InDelta(t, defaultImageGenerationPrice*6, costWithGroupFlat.TotalCost, 1e-12)
+	p1, p2, p4, p8 := 0.04, 0.06, 0.12, 0.30
+	without8K := &ImagePriceConfig{Price1K: &p1, Price2K: &p2, Price4K: &p4}
+	require.InDelta(t, 0.3402,
+		bs.CalculateImageCost("gemini-nano-banana-3", ImageBillingSize8K, 1, without8K, 1.0).TotalCost, 1e-12,
+		"分组没配 8K 价时不能拿 4K 价顶替")
+	with8K := &ImagePriceConfig{Price1K: &p1, Price2K: &p2, Price4K: &p4, Price8K: &p8}
+	require.InDelta(t, p8,
+		bs.CalculateImageCost("gemini-nano-banana-3", ImageBillingSize8K, 1, with8K, 1.0).TotalCost, 1e-12)
 }
