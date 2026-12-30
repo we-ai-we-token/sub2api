@@ -1090,7 +1090,7 @@ func (w *nb3DiscardResponseWriter) WriteHeader(statusCode int) {
 func TestGeminiNB3_ExtractGeminiImagesPassthroughUsageAndCount_EquivalenceAndZeroCopy(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	t.Run("exact equivalence with upstream extractOpenAIUsageFromJSONBytes and extractOpenAIImageCountFromJSONBytes", func(t *testing.T) {
+	t.Run("exact equivalence with extractOpenAIUsageFromJSONBytes and the pre-merge /v1/images counter", func(t *testing.T) {
 		pngSmall := encodeNB3MinimalPNGHeader(1024, 1024, []byte("eq-small"))
 		samples := []struct {
 			name string
@@ -1129,6 +1129,10 @@ func TestGeminiNB3_ExtractGeminiImagesPassthroughUsageAndCount_EquivalenceAndZer
 				body: `{"data":[{"b64_json":"QUJD"}],"output":[{"type":"image_generation_call","id":"c1","result":"QUJD"},{"type":"image_generation_call","id":"c2","result":"REVG"}]}`,
 			},
 			{
+				name: "hybrid data array and output array with statuses and partial_images echo",
+				body: `{"data":[{"b64_json":"QUJD"}],"output":[{"type":"image_generation_call","id":"c1","status":"in_progress","result":"QUJD"},{"type":"image_generation_call","id":"c2","status":"generating","result":"REVG"},{"type":"image_generation_call","id":"c3","partial_images":2,"result":"R0hJ"}]}`,
+			},
+			{
 				name: "non-array output fallback",
 				body: `{"output":[{"type":"image_generation_call","id":"c1","result":"QUJD","quality":"high"}],"usage":{"input_tokens":9,"output_tokens":15}}`,
 			},
@@ -1146,7 +1150,7 @@ func TestGeminiNB3_ExtractGeminiImagesPassthroughUsageAndCount_EquivalenceAndZer
 			t.Run(tc.name, func(t *testing.T) {
 				body := []byte(tc.body)
 				wantUsage, wantOK := extractOpenAIUsageFromJSONBytes(body)
-				wantCount := extractOpenAIImageCountFromJSONBytes(body)
+				wantCount := openAIImagesOutputsFromJSONBytes(body).Count()
 
 				gotUsage, gotCount := extractGeminiImagesPassthroughUsageAndCount(body)
 				require.Equal(t, wantCount, gotCount)

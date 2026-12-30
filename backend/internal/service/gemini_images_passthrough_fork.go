@@ -80,7 +80,7 @@ func hasNonEmptyRawJSONFieldValue(raw string, kind gjson.Type, found bool) bool 
 }
 
 // extractGeminiImagesPassthroughUsageAndCount 零拷贝提取 Gemini /v1/images/* 非流式响应的用量与出图张数，
-// 语义与 extractOpenAIUsageFromJSONBytes 及 extractOpenAIImageCountFromJSONBytes 逐字段完全对齐，
+// 语义与 extractOpenAIUsageFromJSONBytes 及 openAIImagesOutputsFromJSONBytes（合并前判据）逐字段完全对齐，
 // 但通过严格局部的 bodyView 避免 40-300 MB 响应体在 gjson.ParseBytes 与 \/ 反转义中产生整包拷贝，
 // 且返回 OpenAIUsage 中的字符串字段（Quality）全部经 strings.Clone 脱离 body 底层数组。
 func extractGeminiImagesPassthroughUsageAndCount(body []byte) (*OpenAIUsage, int) {
@@ -148,7 +148,7 @@ func extractGeminiImagesPassthroughUsageAndCount(body []byte) (*OpenAIUsage, int
 			respOutputArr = responseObj.Get("output")
 		}
 		if outputArr.IsArray() || respOutputArr.IsArray() {
-			counter := newOpenAIImageOutputCounter()
+			counter := newOpenAIImagesOutputCounter()
 			counter.addOutputArray(outputArr)
 			counter.addOutputArray(respOutputArr)
 			if outputCount := counter.Count(); outputCount > imageCount {
@@ -156,7 +156,7 @@ func extractGeminiImagesPassthroughUsageAndCount(body []byte) (*OpenAIUsage, int
 			}
 		}
 	} else {
-		imageCount = extractOpenAIImageCountFromJSONBytes(body)
+		imageCount = openAIImagesOutputsFromJSONBytes(body).Count()
 	}
 
 	return usage, imageCount
@@ -176,7 +176,7 @@ func collectGeminiImagesPassthroughOutputSizes(body []byte) []string {
 
 	data := gjson.Get(bodyView, "data")
 	if !data.IsArray() {
-		fallback := collectOpenAIResponseImageOutputSizesFromJSONBytes(body)
+		fallback := openAIImagesOutputsFromJSONBytes(body).Sizes()
 		if len(fallback) == 0 {
 			return nil
 		}
