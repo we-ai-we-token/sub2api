@@ -271,7 +271,7 @@ func TestGeminiNB3_ForwardNative_8KAndMultiLayerAndTooLargeGoogleError(t *testin
 			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
 			Body:       io.NopCloser(strings.NewReader(wrappedSSE)),
 		}
-		streamRes, err := svc.handleNativeStreamingResponse(c, resp, c.GetTime("unused"), true, geminiSignalTestAccount(), "req-oauth-1")
+		streamRes, err := svc.handleNativeStreamingResponse(c, resp, c.GetTime("unused"), true, geminiSignalTestAccount(), "req-oauth-1", nil)
 		require.NoError(t, err)
 		require.True(t, streamRes.finished)
 		// 原始行 1 写出 "data: <inner>\n\n"，随后空行 "\n" 原样透传，与既有行为逐字节一致
