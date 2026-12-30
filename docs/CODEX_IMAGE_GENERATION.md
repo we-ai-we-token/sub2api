@@ -19,6 +19,8 @@ Codex 相关的"生图"有**两条独立链路**，不要混淆：
 > **上游请求体格式（网关→codex 端点）**：generations 与 edits **均为 `application/json`**。edits 的图片输入以 `images[].image_url` 的 base64 data URL 内联、mask 为 `mask.image_url`——codex edits 端点**拒绝 `multipart/form-data`**（返回 `{"detail":"Unsupported content type"}`）。
 >
 > 这只影响**网关→上游**这一段；**客户端→网关**入站仍同时支持 multipart 上传与 JSON（`parseOpenAIImagesMultipartRequest` / `parseOpenAIImagesJSONRequest`），客户端调用方式不变。APIKey 路径走公网 `api.openai.com`，edits 仍按公共 API 用 multipart。
+>
+> 客户端在 edits 的 JSON 里传 http(s) 图片 URL（`images[].image_url` / `mask.image_url` / `markup.image_url`）时，网关先把图下载下来转成 data URL 再发上游（`backend/internal/service/openai_images_codex_url_input.go`）：并行下载、整个阶段最长 60 秒，换号重试不重复下载；下载不了回 400 `invalid_image_url`，不打上游、不换号。只有这个端点这么做，APIKey 路径和 Responses 链路的 URL 仍原样交给上游。下载耗时计入生图记录的 `response_ms` / `total_ms`，不计入 `usage_logs.duration_ms`。
 
 | 阶段 | 位置 |
 |---|---|

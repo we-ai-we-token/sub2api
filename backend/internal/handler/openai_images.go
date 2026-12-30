@@ -311,6 +311,13 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 			service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, int64(*result.FirstTokenMs))
 		}
 		if err != nil {
+			var inputURLErr *service.OpenAIImagesInputURLError
+			if errors.As(err, &inputURLErr) { // 二开：参考图 URL 下载不了是客户端错误，回 400，不换号、不重试、不上报调度结果，见 service/openai_images_codex_url_input.go
+				if !failoverClientGone(c) {
+					h.gatewayService.WriteOpenAIImagesInputURLError(c, inputURLErr)
+				}
+				return
+			}
 			if result != nil && result.ImageCount > 0 {
 				reqLog.Warn("openai.images.forward_partial_error_with_image_result",
 					zap.Int64("account_id", account.ID),

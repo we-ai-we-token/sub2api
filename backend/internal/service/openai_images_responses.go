@@ -1978,6 +1978,9 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 		writeOpenAIImagesUpstreamErrorResponse(c, upstreamErr)
 		return nil, upstreamErr
 	}
+	if err := s.inlineOpenAIImagesCodexInputURLs(ctx, parsed); err != nil { // 二开：参考图是 http(s) URL 时先下载成 data URL，见 openai_images_codex_url_input.go
+		return nil, err
+	}
 	startTime := time.Now()
 	if parsed.Stream {
 		return s.forwardOpenAIImagesOAuthStreaming(ctx, c, account, parsed, channelMappedModel, startTime)

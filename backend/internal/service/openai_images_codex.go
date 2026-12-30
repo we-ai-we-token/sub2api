@@ -110,8 +110,9 @@ func buildOpenAIImagesCodexEditsBody(parsed *OpenAIImagesRequest, model string) 
 }
 
 // openAIImagesCodexEditImageURLs returns base64 data URLs for edit inputs: from
-// Uploads (raw bytes) or data-URL InputImageURLs. Remote http(s) URLs are
-// rejected because the codex edits endpoint needs inline image bytes.
+// Uploads (raw bytes) or data-URL InputImageURLs. The codex edits endpoint needs
+// inline image bytes, so remote http(s) URLs are downloaded and replaced before
+// this point (see openai_images_codex_url_input.go); other schemes are rejected.
 func openAIImagesCodexEditImageURLs(parsed *OpenAIImagesRequest) ([]string, error) {
 	out := make([]string, 0, len(parsed.Uploads)+len(parsed.InputImageURLs))
 	for _, up := range parsed.Uploads {
@@ -162,8 +163,8 @@ func openAIImagesBytesDataURL(data []byte, contentType string) string {
 
 // normalizeOpenAIImagesEditDataURL validates a base64 data: URL image input and
 // re-emits it with standard (padded) base64 while preserving the original MIME
-// type. Remote http(s) URLs are rejected because the codex edits endpoint needs
-// inline image bytes.
+// type. Anything else is rejected; remote http(s) URLs never get here because
+// inlineOpenAIImagesCodexInputURLs has already turned them into data URLs.
 func normalizeOpenAIImagesEditDataURL(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if !strings.HasPrefix(raw, "data:") {
