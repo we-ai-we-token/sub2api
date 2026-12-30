@@ -30,7 +30,16 @@ func setOpenAISynthInstructionsTokens(c *gin.Context, n int) {
 	c.Set(openAISynthInstructionsTokensKey, n)
 }
 
-// openAISynthInstructionsTokensFromContext 读取本次请求的注入 token 数（缺省 0）。
+// clearOpenAISynthInstructionsTokens 在每次转发尝试的入口清掉上一个账号留下的注入 token 数。这个数存在整个请求共用的
+// gin.Context 里、只在真的注入时才写：OAuth 失败后换到不注入的账号（API Key、透传）时不清，就会拿上一个账号的量去改
+// 客户端 usage，chat 入口还会少收钱。记录都发生在入口之后，三个入口之间也不互相调用，所以清不掉本次尝试刚记下的量。
+func clearOpenAISynthInstructionsTokens(c *gin.Context) {
+	if c != nil {
+		c.Set(openAISynthInstructionsTokensKey, 0)
+	}
+}
+
+// openAISynthInstructionsTokensFromContext 读取本次尝试的注入 token 数（缺省 0）。
 func openAISynthInstructionsTokensFromContext(c *gin.Context) int {
 	if c == nil {
 		return 0
