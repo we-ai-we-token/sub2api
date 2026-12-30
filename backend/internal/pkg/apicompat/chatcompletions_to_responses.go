@@ -65,6 +65,9 @@ func chatCompletionsToResponses(req *ChatCompletionsRequest, allowAudio bool, op
 	converted.Messages = append([]ChatMessage(nil), req.Messages...)
 	messageAudio := make(map[int]map[int]string)
 	for index, message := range converted.Messages {
+		if !chatMayCarryInputAudio(message.Content) { // 二开：没有音频就不扫，见 chat_input_audio_fork.go
+			continue
+		}
 		var rawParts []json.RawMessage
 		if json.Unmarshal(message.Content, &rawParts) != nil {
 			continue

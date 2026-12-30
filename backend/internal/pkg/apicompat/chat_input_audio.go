@@ -129,6 +129,6 @@ func (request *ChatCompletionsRequest) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, (*plainChatRequest)(request)); err != nil {
 		return err
 	}
-	request.ambiguousInputAudio = chatRequestHasAmbiguousAudio(data)
+	request.ambiguousInputAudio = chatMayCarryInputAudio(data) && chatRequestHasAmbiguousAudio(data) // 二开：没有音频就不扫，见 chat_input_audio_fork.go
 	return nil
 }
