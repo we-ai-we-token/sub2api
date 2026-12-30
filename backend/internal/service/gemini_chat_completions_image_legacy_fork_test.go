@@ -134,6 +134,36 @@ func TestGeminiChatImageLegacyWebSearchToolsFork(t *testing.T) {
 	})
 }
 
+// 思考被正文、工具调用隔开的流式响应：合并前各段 reasoning_content 直接相连，上游 v0.2.33 在后一段前面补空行。
+// 非流式不输出思考内容。image 的期望值在合并前（backup/release-before-v0.2.33）实跑核对过。
+func TestGeminiChatImageLegacyReasoningFork(t *testing.T) {
+	const resp = `{"candidates":[{"content":{"role":"model","parts":[{"text":"first","thought":true},{"text":"one"},{"text":"second","thought":true},{"functionCall":{"name":"lookup","args":{}}},{"text":"third","thought":true},{"text":"two"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":5}}`
+	for model, joint := range map[string]string{"gemini-3-pro-image-preview": "", "gemini-2.5-pro": `\n\n`} {
+		for name, newAccount := range forkGeminiChatAccounts() {
+			t.Run(model+"/"+name, func(t *testing.T) {
+				_, out, _ := forkGeminiChatRoundTrip(t, newAccount(), `{"model":"`+model+`","messages":[{"role":"user","content":"draw"}],"stream":true}`, resp)
+				var deltas []string
+				for _, line := range strings.Split(out, "\n") {
+					if delta := gjson.Get(strings.TrimPrefix(line, "data: "), "choices.0.delta"); delta.IsObject() && !delta.Get("tool_calls").Exists() {
+						deltas = append(deltas, delta.Raw)
+					}
+				}
+				require.Equal(t, []string{
+					`{"role":"assistant"}`,
+					`{"reasoning_content":"first"}`, `{"content":"one"}`,
+					`{"reasoning_content":"` + joint + `second"}`,
+					`{"reasoning_content":"` + joint + `third"}`, `{"content":"two"}`,
+					`{"content":""}`,
+				}, deltas, out)
+
+				_, out, _ = forkGeminiChatRoundTrip(t, newAccount(), `{"model":"`+model+`","messages":[{"role":"user","content":"draw"}]}`, resp)
+				require.Equal(t, "onetwo", gjson.Get(out, "choices.0.message.content").String())
+				require.NotContains(t, out, "reasoning")
+			})
+		}
+	}
+}
+
 func TestGeminiChatImageLegacyForkHookLines(t *testing.T) {
 	src, err := os.ReadFile("gemini_chat_completions_compat_service.go")
 	require.NoError(t, err)
@@ -143,11 +173,13 @@ func TestGeminiChatImageLegacyForkHookLines(t *testing.T) {
 		"geminiResponseToResponsesForkChat(c, opts, collected, originalModel, collectedBytes, usageObj)": 1,
 		"geminiResponseToResponsesForkChat(c, opts, geminiResp, originalModel, respBody, nil)":           1,
 		"groundingInfo := geminiChatCompatForkStreamGrounding(c, opts, grounding.Build())":               1,
+		"geminiChatCompatForkJoinReasoning(c, opts, &resEvt)":                                            1,
 		"responsesReq, err := apicompat.ChatCompletionsToResponsesForGeminiWithMinOutputTokens(":         1,
 	} {
 		require.Equal(t, want, strings.Count(text, hook), hook)
 	}
 	require.Less(t, strings.Index(text, "geminiChatCompatLegacyImageWebSearch(c, account, &ccReq)"), strings.Index(text, "responsesReq, err := apicompat.ChatCompletionsToResponsesForGeminiWithMinOutputTokens("))
+	require.Less(t, strings.Index(text, "geminiChatCompatForkJoinReasoning(c, opts, &resEvt)"), strings.Index(text, "apicompat.ResponsesEventToChatChunks(&resEvt, ccState)"))
 }
 
 // 中间的 Responses 结构也与合并前一致：只有 message，没有 web_search_call、没有 annotations / citations。

@@ -21,6 +21,9 @@ import (
 //     usage 从 prompt_tokens=不含缓存 变成 含缓存 + prompt_tokens_details.cached_tokens。
 //     usage_logs / 计费不变（ClaudeUsage 与合并前相同）。
 //
+// 上游 v0.2.33（5fefd86d1）又加了一处：流式里思考被正文或工具调用隔开时，后一段 reasoning_content 前面补一个空行；
+// 合并前各段直接相连。非流式本来就不输出思考内容，不受影响。
+//
 // 生图模型的判定与 max_tokens 策略同口径（geminiChatCompatImageModelRequest，三个名字任一命中），
 // 由已有的 geminiChatCompatApplyForkRequestPolicy 在 gin context 上打标记；文本模型照走上游。
 //
@@ -28,7 +31,8 @@ import (
 //   - ForwardAsChatCompletions：chatCompletionsToResponses 之前 geminiChatCompatLegacyImageWebSearch；
 //   - forwardClaudeBodyAsOpenAI 的 useUpstreamStream 分支、handleOpenAINonStreamingResponseFromGemini：
 //     geminiResponseToResponses 换成 geminiResponseToResponsesForkChat；
-//   - handleOpenAIStreamingResponseFromGemini：groundingInfo 经 geminiChatCompatForkStreamGrounding。
+//   - handleOpenAIStreamingResponseFromGemini：groundingInfo 经 geminiChatCompatForkStreamGrounding；
+//     ResponsesEventToChatChunks 之前 geminiChatCompatForkJoinReasoning，想让思考分段跟随上游就删掉这一行。
 //
 // 未处理（读代码可见、两棵树未覆盖，见合并报告）：共用 Claude→Gemini 转换里 document → inlineData、
 // tool_result is_error → error、历史思考签名回传、functionResponse 按调用顺序重排。
@@ -72,6 +76,15 @@ func geminiChatCompatForkStreamGrounding(c *gin.Context, opts geminiOpenAIForwar
 		return nil
 	}
 	return info
+}
+
+// geminiChatCompatForkJoinReasoning：生图模型的流式 chat，各段思考直接相连。上游的 ReasoningJoiner 看到思考增量的
+// OutputIndex / SummaryIndex 变了才补空行，这里把它们固定成同一段；转 chat 分片时这两个字段没有别的用途。-1 是上游
+// 自己用来表示「不属于任何输出项」的值，不会和真实的 OutputIndex 撞上。
+func geminiChatCompatForkJoinReasoning(c *gin.Context, opts geminiOpenAIForwardOptions, evt *apicompat.ResponsesStreamEvent) {
+	if evt.Type == "response.reasoning_summary_text.delta" && geminiChatCompatLegacyImageResponse(c, opts) {
+		evt.OutputIndex, evt.SummaryIndex = -1, 0
+	}
 }
 
 // geminiResponseToResponsesForkChat：生图模型的非流式 chat 原样执行合并前的

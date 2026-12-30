@@ -649,6 +649,7 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 				}
 				continue
 			}
+			geminiChatCompatForkJoinReasoning(c, opts, &resEvt) // 二开：生图 chat 的各段思考直接相连，见 gemini_chat_completions_image_legacy_fork.go
 			chunks := apicompat.ResponsesEventToChatChunks(&resEvt, ccState)
 			for _, chunk := range chunks {
 				if disconnected := writeChatChunk(chunk); disconnected {
