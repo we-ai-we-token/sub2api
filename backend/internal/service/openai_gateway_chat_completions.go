@@ -299,6 +299,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	}
 	logger.L().Debug("openai chat_completions: model mapping applied", logFields...)
 
+	var synthDeveloperPrefix string // 二开：本次注入到 input 的默认提示词，见 openai_synth_cache.go
 	if account.UsesOpenAICodexProtocol() {
 		var reqBody map[string]any
 		if err := json.Unmarshal(responsesBody, &reqBody); err != nil {
@@ -315,6 +316,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			return nil, codexResult.Error
 		}
 		setCodexToolNameReverse(c, codexResult.ToolNameReverse)
+		synthDeveloperPrefix = codexResult.SynthDeveloperPrefix // 二开：见 openai_synth_cache.go
 		if !isResponsesShape {
 			ensureCodexOAuthInstructionsField(reqBody)
 		}
@@ -385,7 +387,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	// 若转换后最终 instructions 恰为我方默认合成 base prompt（responses-shape 等场景才会注入），
 	// 记录其 token 数供 RecordUsage 扣减与客户端响应改写；等于客户端 system 提升内容时不匹配、不扣。
 	if s.settingService != nil && s.settingService.IsOpenAISynthCacheHidden(ctx) {
-		finalInstr := gjson.GetBytes(responsesBody, "instructions").String()
+		finalInstr := openAISynthInjectedPrompt(synthDeveloperPrefix, responsesBody) // 二开：GPT-6.2 / 6.3 注入在 developer 消息里，见 openai_synth_cache.go
 		if isDefaultCodexSynthInstructions(finalInstr, upstreamModel, originalModel) {
 			if n := countOpenAISynthInstructionsTokens(upstreamModel, finalInstr); n > 0 {
 				setOpenAISynthInstructionsTokens(c, n)

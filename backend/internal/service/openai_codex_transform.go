@@ -96,6 +96,8 @@ type codexTransformResult struct {
 	PromptCacheKey  string
 	ToolNameReverse map[string]string
 	Error           error
+
+	SynthDeveloperPrefix string // 二开：本次注入到 input 的默认提示词，见 openai_synth_cache.go
 }
 
 type codexOAuthTransformOptions struct {
@@ -328,7 +330,7 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 	// instructions 处理逻辑：仅在 instructions 为空时填充默认值。
 	if !opts.SkipDefaultInstructions && isInstructionsEmpty(reqBody) {
 		if useCacheableDeveloperPrefix && !opts.IsCompact {
-			if applyCacheableCodexDefault(reqBody, normalizedModel) {
+			if applyCacheableCodexDefaultNotingSynth(reqBody, normalizedModel, &result.SynthDeveloperPrefix) { // 二开：记下注入，见 openai_synth_cache.go
 				result.Modified = true
 			}
 		} else if applyInstructions(reqBody, opts.IsCodexCLI, opts.DefaultInstructions) {

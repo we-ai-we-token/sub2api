@@ -490,12 +490,13 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		markPatchSet("reasoning.effort", "none")
 		logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Normalized reasoning.effort: minimal -> none (account: %s)", account.Name)
 	}
+	var synthDeveloperPrefix string // 二开：本次注入到 input 的默认提示词，见 openai_synth_cache.go
 	if cacheableDefault {
 		decoded, decodeErr := ensureReqBody()
 		if decodeErr != nil {
 			return nil, decodeErr
 		}
-		if applyCacheableCodexDefault(decoded, upstreamModel) {
+		if applyCacheableCodexDefaultNotingSynth(decoded, upstreamModel, &synthDeveloperPrefix) { // 二开：记下注入，见 openai_synth_cache.go
 			markDecodedModified()
 		}
 	}
@@ -902,7 +903,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	var synthInstructionsTokens int
 	if instructionsEmpty && !compatMessagesBridge && s.settingService != nil &&
 		s.settingService.IsOpenAISynthCacheHidden(ctx) {
-		finalInstr := gjson.GetBytes(body, "instructions").String()
+		finalInstr := openAISynthInjectedPrompt(synthDeveloperPrefix, body) // 二开：GPT-6.2 / 6.3 注入在 developer 消息里，见 openai_synth_cache.go
 		if isDefaultCodexSynthInstructions(finalInstr, upstreamModel, reqModel) {
 			if n := countOpenAISynthInstructionsTokens(upstreamModel, finalInstr); n > 0 {
 				synthInstructionsTokens = n

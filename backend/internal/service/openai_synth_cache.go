@@ -65,6 +65,41 @@ func isDefaultCodexSynthInstructions(finalInstr string, models ...string) bool {
 	return false
 }
 
+// applyCacheableCodexDefaultNotingSynth 调上游的 applyCacheableCodexDefault，并在它真的插入了默认提示词时把这段
+// 文本记到 *injected。GPT-6.2 / 6.3 的默认提示词放在 input 开头的 developer 消息里、顶层 instructions 恒为空，
+// 「instructions 等于默认提示词」这个判定认不出来。
+//
+// 必须在注入这一刻记，不能事后按文本找：客户端自己发来同一段提示词时那是它的内容，不能替它少算。上游函数的返回值
+// 也不能当信号，补一个空 instructions 同样返回 true；它只会往 input 里插这一条，所以看条数有没有变多。
+func applyCacheableCodexDefaultNotingSynth(body map[string]any, model string, injected *string) bool {
+	before := openAIResponsesInputItemCount(body["input"])
+	modified := applyCacheableCodexDefault(body, model)
+	if openAIResponsesInputItemCount(body["input"]) > before {
+		*injected = defaultCodexSynthInstructions(model)
+	}
+	return modified
+}
+
+// openAIResponsesInputItemCount 返回 input 的条数；字符串形态按一条用户消息算，与上游展开它的方式一致。
+func openAIResponsesInputItemCount(input any) int {
+	switch v := input.(type) {
+	case []any:
+		return len(v)
+	case string:
+		return 1
+	}
+	return 0
+}
+
+// openAISynthInjectedPrompt 返回本次出站里要拿去判定「是不是我方注入」的提示词：developerPrefix 是注入时记下的那份
+// （GPT-6.2 / 6.3），没有就取最终请求体的顶层 instructions（其余模型，仍由调用方按相等判定）。
+func openAISynthInjectedPrompt(developerPrefix string, body []byte) string {
+	if developerPrefix != "" {
+		return developerPrefix
+	}
+	return gjson.GetBytes(body, "instructions").String()
+}
+
 // countOpenAISynthInstructionsTokens 用与 count_tokens 一致的 tiktoken 编码器
 // （o200k_base / cl100k_base，按模型选择）估算注入 instructions 的 token 数。
 // 失败或空串返回 0（安全：0 表示不扣减，行为回退到现状）。
