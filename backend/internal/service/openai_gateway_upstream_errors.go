@@ -857,7 +857,7 @@ func writeOpenAIJSONOrCommittedSSEError(c *gin.Context, statusCode int, errType,
 		writeOpenAICompactSSEFailureMessage(c, statusCode, errType, message)
 		return
 	}
-	c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
+	setOpenAIErrorResponseJSONContentType(c) // 二开：/v1/images 不改已有的 Content-Type，见 openai_images_error_write_fork.go
 	c.JSON(statusCode, gin.H{
 		"error": gin.H{
 			"type":    errType,

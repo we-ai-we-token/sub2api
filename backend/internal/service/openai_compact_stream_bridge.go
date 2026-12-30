@@ -64,6 +64,9 @@ func isOpenAISSEStreamCommitted(c *gin.Context) bool {
 	if StopOpenAICompactSSEKeepaliveCommitted(c) {
 		return true
 	}
+	if OpenAIImagesLegacyRetryAfter(c) { // 二开：/v1/images 排队 ping 之后仍写 JSON 错误体，见 openai_images_error_write_fork.go
+		return false
+	}
 	return c != nil && c.Writer != nil && c.Writer.Written() &&
 		strings.HasPrefix(strings.ToLower(c.Writer.Header().Get("Content-Type")), "text/event-stream")
 }
