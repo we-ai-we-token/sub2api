@@ -1168,7 +1168,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 	}
 
 	usage := OpenAIUsage{}
-	imageCounter := newOpenAIImageOutputCounter()
+	imageCounter := newOpenAIImagesStreamOutputCounter() // 二开：计张保持合并前判据，见 openai_images_output_count_fork.go
 	var firstTokenMs *int
 	clientDisconnected := false
 	lastDownstreamWriteAt := time.Now()

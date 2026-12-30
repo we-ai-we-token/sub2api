@@ -887,7 +887,7 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageTokenCostForResult(
 	imageCountUnmeasured := false
 	if result != nil {
 		imageCount = result.ImageCount
-		imageCountUnmeasured = result.ImageCountUnmeasured
+		imageCountUnmeasured = result.ImageCountUnmeasured || result.ImageEndpoint // 二开：/v1/images 没数到图仍按合并前收 1 张，见 openai_images_output_count_fork.go
 	}
 	if result == nil || len(result.TurnUsages) == 0 {
 		return s.calculateOpenAIRecordUsageTokenCost(

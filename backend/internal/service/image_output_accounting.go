@@ -15,6 +15,8 @@ type openAIImageOutputCounter struct {
 	dataSizes    []string
 	count        int
 	maxDataCount int
+
+	legacyPartialFilter bool // 二开：/v1/images 流式出口按合并前的判据过滤部分图，见 openai_images_output_count_fork.go
 }
 
 func newOpenAIImageOutputCounter() *openAIImageOutputCounter {
@@ -157,7 +159,7 @@ func (c *openAIImageOutputCounter) addImageOutputItem(item gjson.Result) {
 	if itemType != "" && itemType != "image_generation_call" && itemType != "image_generation.completed" && itemType != "image_edit.completed" {
 		return
 	}
-	if isPartialOpenAIImageOutputItem(item, itemType) {
+	if c.skipsPartialImageOutputItem(item, itemType) { // 二开：/v1/images 流式出口保持合并前判据，见 openai_images_output_count_fork.go
 		return
 	}
 	result := strings.TrimSpace(item.Get("result").String())
