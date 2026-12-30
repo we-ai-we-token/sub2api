@@ -2038,8 +2038,8 @@ func (s *OpenAIGatewayService) handleNonStreamingResponseWithOptions(ctx context
 		OpenAIUsage:      usage,
 		usage:            usage,
 		responseID:       extractOpenAIResponseIDFromJSONBytes(body),
-		imageCount:       countOpenAIResponseImageOutputsFromJSONBytes(body),
-		imageOutputSizes: collectOpenAIResponseImageOutputSizesFromJSONBytes(body),
+		imageCount:       openAIResponsesNonStreamOutputsFromJSONBytes(body).Count(), // 二开：generating 且带 result 的照计，见 image_output_accounting_fork.go
+		imageOutputSizes: openAIResponsesNonStreamOutputsFromJSONBytes(body).Sizes(), // 二开：同上
 		searchCount:      countGrokNativeSearchCallsFromJSONBytes(body),
 	}, nil
 }

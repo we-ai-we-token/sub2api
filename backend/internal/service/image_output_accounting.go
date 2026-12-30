@@ -16,7 +16,8 @@ type openAIImageOutputCounter struct {
 	count        int
 	maxDataCount int
 
-	legacyPartialFilter bool // 二开：/v1/images 按合并前的判据过滤部分图，见 openai_images_output_count_fork.go
+	legacyPartialFilter     bool // 二开：/v1/images 按合并前的判据过滤部分图，见 openai_images_output_count_fork.go
+	generatingResultIsFinal bool // 二开：/v1/responses 非流式，generating 且带 result 的算成品，见 image_output_accounting_fork.go
 }
 
 func newOpenAIImageOutputCounter() *openAIImageOutputCounter {
@@ -145,15 +146,8 @@ func isPartialOpenAIImageOutputItem(item gjson.Result, itemType string) bool {
 		return true
 	}
 	switch strings.ToLower(strings.TrimSpace(item.Get("status").String())) {
-	case "partial_image", "in_progress":
+	case "partial_image", "in_progress", "generating":
 		return true
-	case "generating":
-		// 二开：成品条目可能停在 status=generating、却已带着 result（上游 f2ca16577 / 2b5944fd6 就是为它加的归一化）。
-		// 流式链路先经 normalizeCompletedImageGenerationStatus 改成 completed 再计数；/v1/responses 非流式直接数
-		// 上游原文，不认它就会漏计张数、按文本收费。带 result 的按成品计，用例见 image_output_accounting_fork_test.go。
-		if strings.TrimSpace(item.Get("result").String()) == "" {
-			return true
-		}
 	}
 	return item.Get("partial_image_b64").Exists() || item.Get("partial_image_index").Exists()
 }
@@ -166,7 +160,7 @@ func (c *openAIImageOutputCounter) addImageOutputItem(item gjson.Result) {
 	if itemType != "" && itemType != "image_generation_call" && itemType != "image_generation.completed" && itemType != "image_edit.completed" {
 		return
 	}
-	if c.skipsPartialImageOutputItem(item, itemType) { // 二开：/v1/images 保持合并前判据，见 openai_images_output_count_fork.go
+	if c.skipsPartialImageOutputItem(item, itemType) { // 二开：没带二开标记的计数器与上游相同，见 image_output_accounting_fork.go
 		return
 	}
 	result := strings.TrimSpace(item.Get("result").String())
@@ -267,13 +261,13 @@ func collectOpenAIResponseImageOutputSizesFromJSONBytes(body []byte) []string {
 }
 
 func countOpenAIImageOutputsFromSSEBody(body string) int {
-	counter := newOpenAIImageOutputCounter()
+	counter := newOpenAIResponsesNonStreamOutputCounter() // 二开：只有 /v1/responses 非流式在用，generating 且带 result 的照计，见 image_output_accounting_fork.go
 	counter.AddSSEBody(body)
 	return counter.Count()
 }
 
 func collectOpenAIImageOutputSizesFromSSEBody(body string) []string {
-	counter := newOpenAIImageOutputCounter()
+	counter := newOpenAIResponsesNonStreamOutputCounter() // 二开：只有 /v1/responses 非流式在用，generating 且带 result 的照计，见 image_output_accounting_fork.go
 	counter.AddSSEBody(body)
 	return counter.Sizes()
 }

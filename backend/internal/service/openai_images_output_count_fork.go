@@ -1,11 +1,5 @@
 package service
 
-import (
-	"strings"
-
-	"github.com/tidwall/gjson"
-)
-
 // 二开：OpenAI / Gemini 分组 /v1/images 的计张、以及「一张图都没数到」时的计费保持合并前。
 //
 // 上游 v0.2.33 改了两处共享的计张 / 计费：
@@ -31,7 +25,8 @@ import (
 // Grok 分组的 /v1/images（grok_media.go）跟随上游。
 //
 // 另有两处 hook：
-//   - image_output_accounting.go addImageOutputItem 过滤部分图的那一行（配合计数器上的 legacyPartialFilter 字段）；
+//   - image_output_accounting.go addImageOutputItem 过滤部分图的那一行，按计数器上的 legacyPartialFilter 选判据
+//     （skipsPartialImageOutputItem，在 image_output_accounting_fork.go）；
 //   - openai_gateway_usage.go calculateOpenAIRecordUsageTokenCostForResult 取 imageCountUnmeasured 的那一行：
 //     /v1/images 的结果（ImageEndpoint）当作「张数未知」，上游对这种结果本来就照旧收 1 张。
 //
@@ -52,13 +47,4 @@ func openAIImagesOutputsFromJSONBytes(body []byte) *openAIImageOutputCounter {
 	counter := newOpenAIImagesOutputCounter()
 	counter.AddJSONResponse(body)
 	return counter
-}
-
-// skipsPartialImageOutputItem 是 addImageOutputItem 过滤部分图的那一行：带 legacyPartialFilter 时执行合并前
-// 原样的判断，否则与上游相同。
-func (c *openAIImageOutputCounter) skipsPartialImageOutputItem(item gjson.Result, itemType string) bool {
-	if c.legacyPartialFilter {
-		return strings.Contains(strings.ToLower(item.Raw), "partial_image")
-	}
-	return isPartialOpenAIImageOutputItem(item, itemType)
 }
