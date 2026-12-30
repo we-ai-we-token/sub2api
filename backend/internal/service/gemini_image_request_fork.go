@@ -9,20 +9,23 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// 二开：GeminiMessagesCompatService 转发的生图请求保持合并前的账号冷却。
+// 二开：GeminiMessagesCompatService 转发的生图请求保持合并前的账号冷却与计量。上游 v0.2.33 改了三处共享代码：
 //
-// 上游 v0.2.33（93f713612）把 Gemini 在拒绝连接 / 无路由 / DNS 失败时的账号冷却从 10 分钟改成 30 秒；代理鉴权失败
-// 仍是 10 分钟，EOF / reset / 超时仍不冷却。按「生图链路既有行为逐字节保持」（包括账号状态写入），生图请求保持
-// 10 分钟，文本模型跟随上游。生产上有的号同时服务两类模型：SetTempUnschedulable 只延长不缩短，文本请求写的 30 秒
-// 盖不掉生图请求写的 10 分钟。
-//
-// hook 四处：
-//   - gemini_upstream_transport_error.go 取冷却时长的那一行；
-//   - gemini_messages_compat_service.go 的 ForwardNative、Forward，gemini_chat_completions_compat_service.go 的
-//     forwardClaudeBodyAsOpenAI：调 handleUpstreamTransportError 时给 ctx 打标记。
-//
-// 想让生图跟随上游：第一处换回 classifyUpstreamTransportError(err).cooldown()，后三处换回 ctx。
-// /v1beta/interactions 没接：二开的生图能力本来就不覆盖这个入口。
+//  1. 账号冷却（93f713612）：拒绝连接 / 无路由 / DNS 失败时，账号停调从 10 分钟改成 30 秒；代理鉴权失败仍是
+//     10 分钟，EOF / reset / 超时仍不停调。生图请求保持 10 分钟，文本模型跟随上游。生产上有的号同时服务两类
+//     模型：SetTempUnschedulable 只延长不缩短，文本请求写的 30 秒盖不掉生图请求写的 10 分钟。
+//     hook 四处：gemini_upstream_transport_error.go 取冷却时长的那一行；ForwardNative、Forward（都在
+//     gemini_messages_compat_service.go）和 forwardClaudeBodyAsOpenAI（gemini_chat_completions_compat_service.go）
+//     调 handleUpstreamTransportError 时给 ctx 打标记。/v1beta/interactions 没接，二开的生图能力本来就不覆盖它。
+//     跟随上游：第一处换回 classifyUpstreamTransportError(err).cooldown()，后三处换回 ctx。
+//  2. 搜索计量（20af939ef）：分组配了搜索单价时，ForwardNative 从每个响应片段里取 candidates 数 Google 搜索次数。
+//     gjson 会把取到的值整段拷贝，记下的搜索词还引用着这份拷贝，而一张图的响应就有几十 MB；没出图、只回了
+//     文字的响应（NB3 / 2.1）还会加收搜索费。生图请求不做这个计量，照合并前只按图或 token 收费。
+//     hook 一处：ForwardNative 里挂 observeGrounding 的条件。跟随上游：删掉最后一个条件。
+//  3. 用量解析（519d6180c）：geminiUsageCounters.observe 开头加了整段 JSON 校验。大响应多扫一遍；上游回 200 但 JSON
+//     不合法（被截断、字符串里有裸控制字符）时，用量从照记变成 0。改回只判空，文本链路一起回到合并前；上游同时
+//     新增的 observeEnvelope 自己会校验，不受影响。
+//     hook 一处：observe 的第一个判断。跟随上游：加回 || !gjson.ValidBytes(data)。
 
 // geminiForwardsImageRequest 判断正在转发的是不是生图请求。不另立名单，取现有两个口径的并集：
 //   - IsGeminiImagesPassthroughModel：/v1beta 落生图记录的口径；

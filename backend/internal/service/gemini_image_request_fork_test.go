@@ -16,13 +16,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
-// 二开：GeminiMessagesCompatService 转发的生图请求保持合并前的账号冷却（gemini_image_request_fork.go）。
-// 期望值取自合并前的判断原文，并在合并前的提交（backup/release-before-v0.2.33）上实跑核对过。
+// 二开：GeminiMessagesCompatService 转发的生图请求保持合并前的账号冷却与计量（gemini_image_request_fork.go）。
+// 期望值取自合并前的判断原文，以及在合并前的提交（backup/release-before-v0.2.33）上实跑的结果。
 
 // geminiImageRequestForkMappings 是生产上在用的客户端模型名到账号映射后名字的几种组合。
 var geminiImageRequestForkMappings = map[string]string{
@@ -176,6 +178,113 @@ func TestGeminiImageRequestFork_TransportCooldown(t *testing.T) {
 	require.Positive(t, differsFromUpstream, "上游的冷却时长已与合并前相同时，这个 hook 可以删掉")
 }
 
+// forwardAndBillGeminiImageRequestFork 走一遍 ForwardNative 与 RecordUsage，返回转发结果和落库的用量。分组配了
+// 搜索单价（14 美元 / 千次）和 token 价卡（输入 0.5、输出 3 美元 / 百万）。
+func forwardAndBillGeminiImageRequestFork(t *testing.T, model, mode, requestBody, response string) (*ForwardResult, *UsageLog) {
+	t.Helper()
+	account := geminiSignalTestAccount()
+	account.Credentials["model_mapping"] = map[string]any{"my-banana": "[A.s]nano-banana-pro"}
+	action, contentType := "generateContent", "application/json"
+	switch mode {
+	case "sse":
+		action, contentType, response = "streamGenerateContent", "text/event-stream", "data: "+response+"\n\n"
+	case "buffered_sse":
+		account.Type = AccountTypeOAuth
+		account.Credentials["project_id"] = "test-project"
+		account.Credentials["access_token"] = "test-token"
+		contentType, response = "text/event-stream", `data: {"response":`+response+"}\n\n"
+	}
+	svc := &GeminiMessagesCompatService{
+		httpUpstream: &queuedHTTPUpstreamStub{responses: []*http.Response{{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {contentType}},
+			Body:       io.NopCloser(strings.NewReader(response)),
+		}}},
+		cfg: &config.Config{}, tokenProvider: &GeminiTokenProvider{},
+	}
+	groupID := int64(77)
+	apiKey := &APIKey{ID: 10, GroupID: &groupID, Group: &Group{
+		ID: groupID, Platform: PlatformGemini, Status: StatusActive, Hydrated: true, RateMultiplier: 2.2,
+		AllowImageGeneration: true, SearchPricePer1k: testPtrFloat64(14),
+		ModelPricing: []ChannelModelPricing{{
+			Models: []string{model}, BillingMode: BillingModeToken,
+			InputPrice: testPtrFloat64(0.50 / 1_000_000), OutputPrice: testPtrFloat64(3.00 / 1_000_000),
+		}},
+	}}
+	c, recorder := newAntigravityCompatContext(http.MethodPost, "/v1beta/models/"+model+":"+action, []byte(requestBody))
+	c.Set("api_key", apiKey)
+	result, err := svc.ForwardNative(context.Background(), c, account, model, action, mode == "sse", []byte(requestBody))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, recorder.Code)
+
+	logs := &openAIRecordUsageLogRepoStub{inserted: true}
+	users := &openAIRecordUsageUserRepoStub{}
+	gateway := newGatewayRecordUsageServiceForTest(logs, users, &openAIRecordUsageSubRepoStub{})
+	gateway.resolver = NewModelPricingResolver(nil, gateway.billingService)
+	require.NoError(t, gateway.RecordUsage(context.Background(), &RecordUsageInput{
+		Result: result, APIKey: apiKey, User: &User{ID: 20}, Account: account,
+	}))
+	require.NotNil(t, logs.lastLog)
+	require.InDelta(t, logs.lastLog.ActualCost, users.lastAmount, 1e-12)
+	return result, logs.lastLog
+}
+
+const (
+	geminiImageRequestForkPlainBody = `{"contents":[{"role":"user","parts":[{"text":"draw"}]}],"tools":[{"googleSearch":{}}]}`
+	geminiImageRequestForkUsage     = `"usageMetadata":{"promptTokenCount":617,"candidatesTokenCount":3460}`
+)
+
+// 生图请求只回了文字、又带搜索元数据：合并前只按 token 收 0.0106885，上游会再加 3 次搜索的 0.042。
+func TestGeminiImageRequestFork_NoSearchFee(t *testing.T) {
+	const response = `{"candidates":[{"content":{"parts":[{"text":"answer"}]},"finishReason":"STOP","groundingMetadata":{"webSearchQueries":["alpha","beta","gamma"]}}],` +
+		geminiImageRequestForkUsage + `,"modelVersion":"gemini-3-pro-image"}`
+	for _, tc := range []struct {
+		name, model, body string
+		want              float64
+	}{
+		{"nb3", "gemini-nano-banana-3", geminiImageRequestForkPlainBody, 0.0106885},
+		{"nb2.1", "gemini-nano-banana-2.1", geminiImageRequestForkPlainBody, 0.0106885},
+		{"alias_asking_for_image", "my-banana", `{"contents":[{"role":"user","parts":[{"text":"draw"}]}],"generationConfig":{"responseModalities":["TEXT","IMAGE"]}}`, 0.0106885},
+		{"text_follows_upstream", "gemini-4-neon", geminiImageRequestForkPlainBody, 0.0526885},
+	} {
+		for _, mode := range []string{"json", "sse", "buffered_sse"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				result, usageLog := forwardAndBillGeminiImageRequestFork(t, tc.model, mode, tc.body, response)
+				require.Zero(t, result.ImageCount)
+				require.InDelta(t, tc.want, usageLog.TotalCost, 1e-12)
+				require.InDelta(t, tc.want*2.2, usageLog.ActualCost, 1e-12)
+			})
+		}
+	}
+}
+
+// 上游回 200 但 JSON 不合法：合并前照样记用量，上游会记 0。
+func TestGeminiImageRequestFork_InvalidJSONKeepsUsage(t *testing.T) {
+	const candidates = `"candidates":[{"content":{"parts":[{"text":"answer"}]},"finishReason":"STOP"}]`
+	responses := map[string]string{
+		"truncated":        `{` + geminiImageRequestForkUsage + `,"candidates":[{"content":{"parts":[{"text":"abc`,
+		"raw_control_char": `{` + geminiImageRequestForkUsage + `,"candidates":[{"content":{"parts":[{"text":"a` + "\x01" + `b"}]}}]}`,
+		"trailing_garbage": `{` + candidates + `,` + geminiImageRequestForkUsage + `} trailing`,
+		"snake_case":       `{` + candidates + `,"usage_metadata":{"prompt_token_count":617,"candidates_token_count":3460`,
+	}
+	for name, response := range responses {
+		require.False(t, gjson.Valid(response), name)
+		for _, model := range []string{"gemini-nano-banana-3", "gemini-nano-banana-2.1", "gemini-4-neon"} {
+			for _, mode := range []string{"json", "sse"} {
+				t.Run(name+"/"+model+"/"+mode, func(t *testing.T) {
+					result, usageLog := forwardAndBillGeminiImageRequestFork(t, model, mode, geminiImageRequestForkPlainBody, response)
+					require.Equal(t, ClaudeUsage{InputTokens: 617, OutputTokens: 3460}, result.Usage)
+					require.InDelta(t, 0.0106885, usageLog.TotalCost, 1e-12)
+				})
+			}
+		}
+		require.Nil(t, new(geminiUsageCounters).observeEnvelope([]byte(response)), "observe 不校验之后，observeEnvelope 要自己校验")
+	}
+	for _, payload := range []string{"", "null", "oops", `{"candidates":[]}`} {
+		require.Nil(t, extractGeminiUsage([]byte(payload)), payload)
+	}
+}
+
 func TestGeminiImageRequestForkHookLines(t *testing.T) {
 	for file, lines := range map[string]map[string]int{
 		"gemini_upstream_transport_error.go": {
@@ -185,6 +294,8 @@ func TestGeminiImageRequestForkHookLines(t *testing.T) {
 			"transportErr := s.handleUpstreamTransportError(withGeminiImageTransportCooldown(ctx, c, body, originalModel, mappedModel), c, account, err)":  1,
 			"return nil, s.handleUpstreamTransportError(withGeminiImageTransportCooldown(ctx, c, geminiReq, originalModel, mappedModel), c, account, err)": 1,
 			"s.handleUpstreamTransportError(": 2,
+			"configuredGeminiGroundingPrice(getAPIKeyFromContext(c)) != nil &&\n\t\t!geminiForwardsImageRequest(c, body, originalModel, mappedModel) {": 1,
+			"func (c *geminiUsageCounters) observe(data []byte) *ClaudeUsage {\n\tif len(data) == 0 {":                                                  1,
 		},
 		"gemini_chat_completions_compat_service.go": {
 			"return nil, s.handleUpstreamTransportError(withGeminiImageTransportCooldown(ctx, c, geminiReq, originalModel, mappedModel), c, account, err)": 1,

@@ -1574,7 +1574,8 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 	var groundingQueries geminiGroundingQueries
 	var observeGrounding func([]byte)
 	if action != "countTokens" && account.Platform == PlatformGemini &&
-		configuredGeminiGroundingPrice(getAPIKeyFromContext(c)) != nil {
+		configuredGeminiGroundingPrice(getAPIKeyFromContext(c)) != nil &&
+		!geminiForwardsImageRequest(c, body, originalModel, mappedModel) { // 二开：生图请求不做搜索计量，见 gemini_image_request_fork.go
 		observeGrounding = groundingQueries.observe
 	}
 
@@ -3354,7 +3355,7 @@ func (c *geminiUsageCounters) observeEnvelope(payload []byte) *ClaudeUsage {
 }
 
 func (c *geminiUsageCounters) observe(data []byte) *ClaudeUsage {
-	if len(data) == 0 || !gjson.ValidBytes(data) {
+	if len(data) == 0 { // 二开：保持合并前，不整段校验 JSON，见 gemini_image_request_fork.go
 		return nil
 	}
 	usage := gjson.GetBytes(data, "usageMetadata")
