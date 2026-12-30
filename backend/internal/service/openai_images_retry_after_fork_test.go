@@ -32,6 +32,11 @@ func (openAIImagesRetryAfterForkRepo) SetModelRateLimit(context.Context, int64, 
 
 func runOpenAIImagesRetryAfterForkErrorResponse(t *testing.T, svc *OpenAIGatewayService, marked bool, status int, header http.Header, body string) (*httptest.ResponseRecorder, error) {
 	t.Helper()
+	return runOpenAIImagesRetryAfterForkErrorResponseForModel(t, svc, "gpt-image-2", marked, status, header, body)
+}
+
+func runOpenAIImagesRetryAfterForkErrorResponseForModel(t *testing.T, svc *OpenAIGatewayService, model string, marked bool, status int, header http.Header, body string) (*httptest.ResponseRecorder, error) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -45,7 +50,7 @@ func runOpenAIImagesRetryAfterForkErrorResponse(t *testing.T, svc *OpenAIGateway
 	}
 	resp := &http.Response{StatusCode: status, Header: h, Body: io.NopCloser(bytes.NewReader([]byte(body)))}
 	account := &Account{ID: 101, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true}
-	_, err := svc.handleErrorResponse(context.Background(), resp, c, account, []byte(`{"model":"gpt-image-2"}`))
+	_, err := svc.handleErrorResponse(context.Background(), resp, c, account, []byte(`{"model":"`+model+`"}`))
 	return rec, err
 }
 

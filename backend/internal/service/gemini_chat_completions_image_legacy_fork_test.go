@@ -143,11 +143,11 @@ func TestGeminiChatImageLegacyForkHookLines(t *testing.T) {
 		"geminiResponseToResponsesForkChat(c, opts, collected, originalModel, collectedBytes, usageObj)": 1,
 		"geminiResponseToResponsesForkChat(c, opts, geminiResp, originalModel, respBody, nil)":           1,
 		"groundingInfo := geminiChatCompatForkStreamGrounding(c, opts, grounding.Build())":               1,
-		"responsesReq, err := chatCompletionsToResponses(s.cfg, &ccReq)":                                 1,
+		"responsesReq, err := apicompat.ChatCompletionsToResponsesForGeminiWithMinOutputTokens(":         1,
 	} {
 		require.Equal(t, want, strings.Count(text, hook), hook)
 	}
-	require.Less(t, strings.Index(text, "geminiChatCompatLegacyImageWebSearch(c, account, &ccReq)"), strings.Index(text, "responsesReq, err := chatCompletionsToResponses(s.cfg, &ccReq)"))
+	require.Less(t, strings.Index(text, "geminiChatCompatLegacyImageWebSearch(c, account, &ccReq)"), strings.Index(text, "responsesReq, err := apicompat.ChatCompletionsToResponsesForGeminiWithMinOutputTokens("))
 }
 
 // 中间的 Responses 结构也与合并前一致：只有 message，没有 web_search_call、没有 annotations / citations。

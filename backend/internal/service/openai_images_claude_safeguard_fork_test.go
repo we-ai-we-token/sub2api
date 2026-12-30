@@ -75,7 +75,8 @@ func TestOpenAIImagesClaudeSafeguardForkPredicateMatchesPreMerge(t *testing.T) {
 }
 
 // codex images 端点的流式出口走通用 handleErrorResponse：生图请求保持合并前的 502 通用文案，
-// 其余链路是上游的「原状态码 + 上游文案」。
+// 其余链路是上游的「原状态码 + 上游文案」。上游 v0.2.33（cb06cf9f9）起对生图模型名不再认 Claude
+// safeguard，所以「其余链路」这一半用文本模型。
 func TestOpenAIImagesClaudeSafeguardForkHandleErrorResponse(t *testing.T) {
 	const blocked = `{"error":{"type":"invalid_request_error","message":"Output blocked by content filtering policy"}}`
 	svc := &OpenAIGatewayService{cfg: &config.Config{}}
@@ -85,7 +86,7 @@ func TestOpenAIImagesClaudeSafeguardForkHandleErrorResponse(t *testing.T) {
 	require.Equal(t, http.StatusBadGateway, legacy.Code)
 	require.JSONEq(t, `{"error":{"type":"upstream_error","message":"Upstream access forbidden, please contact administrator"}}`, legacy.Body.String())
 
-	upstream, upstreamErr := runOpenAIImagesRetryAfterForkErrorResponse(t, svc, false, http.StatusForbidden, nil, blocked)
+	upstream, upstreamErr := runOpenAIImagesRetryAfterForkErrorResponseForModel(t, svc, "gpt-5.5", false, http.StatusForbidden, nil, blocked)
 	require.Error(t, upstreamErr)
 	require.Equal(t, http.StatusForbidden, upstream.Code)
 	require.Contains(t, upstream.Body.String(), "Output blocked by content filtering policy")
