@@ -1056,7 +1056,7 @@ func (s *GeminiMessagesCompatService) writeGeminiOpenAIMappedError(
 
 func (s *GeminiMessagesCompatService) writeChatCompletionsError(c *gin.Context, status int, errType, message string) error {
 	// 组合池从 OpenAI 委派链换号而来时，心跳可能已提交 SSE 响应头。
-	if gatewaySSEStarted(c) {
+	if gatewaySSEStarted(c) && !GeminiChatLegacyImageSSE(c) { // 二开：生图 chat 流保持合并前写法，见 gemini_chat_completions_image_sse_fork.go
 		writeGatewayCCError(c, status, errType, message)
 		return fmt.Errorf("%s", message)
 	}

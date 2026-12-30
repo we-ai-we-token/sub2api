@@ -2355,7 +2355,7 @@ func (h *GatewayHandler) handleStreamingAwareErrorWithCode(c *gin.Context, statu
 				errorCode = `,"code":` + strconv.Quote(code)
 			}
 			errorData := `data: {"type":"error","error":{"type":` + strconv.Quote(errType) + errorCode + `,"message":` + strings.TrimSuffix(messageJSON.String(), "\n") + `}}` + "\n\n"
-			if err := writeErrorEvent(c.Writer, errorData); err != nil {
+			if err := writeGatewayStreamErrorEvent(c, errType, code, message, errorData); err != nil { // 二开：生图 chat 流保持合并前写法，见 gemini_chat_completions_image_sse_fork.go
 				_ = c.Error(err)
 			}
 			flusher.Flush()

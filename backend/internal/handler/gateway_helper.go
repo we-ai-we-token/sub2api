@@ -140,7 +140,7 @@ const (
 
 // resolveSSEPingFormat maps Claude JSON pings to SSE comments on OpenAI-compatible routes.
 func resolveSSEPingFormat(c *gin.Context, configured SSEPingFormat) SSEPingFormat {
-	if configured != SSEPingFormatClaude {
+	if configured != SSEPingFormatClaude || service.GeminiChatLegacyImageSSE(c) { // 二开：生图 chat 流保持合并前写法，见 gemini_chat_completions_image_sse_fork.go
 		return configured
 	}
 	if inboundIsOpenAICompatible(c) {

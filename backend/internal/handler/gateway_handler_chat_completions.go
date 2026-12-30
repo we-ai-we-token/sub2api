@@ -142,6 +142,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 	slotCtx, nonStreamDrain, cleanupNonStreamDrain := h.prepareNonStreamDisconnectDrain(c, reqLog, reqStream)
 	defer cleanupNonStreamDrain()
 
+	service.MarkGeminiChatLegacyImageSSE(c, effectiveAPIKeyPlatform(c, apiKey), reqModel, channelMapping.MappedModel) // 二开：生图 chat 流保持合并前写法，见 gemini_chat_completions_image_sse_fork.go
 	userReleaseFunc, err := h.concurrencyHelper.AcquireUserSlotWithWait(c, subject.UserID, subject.Concurrency, reqStream, &streamStarted)
 	if err != nil {
 		reqLog.Warn("gateway.cc.user_slot_acquire_failed", zap.Error(err))
@@ -662,7 +663,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 
 // chatCompletionsErrorResponse writes an error in OpenAI Chat Completions format.
 func (h *GatewayHandler) chatCompletionsErrorResponse(c *gin.Context, status int, errType, message string) {
-	if securityAuditStreamCommitted(c) {
+	if !service.GeminiChatLegacyImageSSE(c) && securityAuditStreamCommitted(c) { // 二开：生图 chat 流保持合并前写法，见 gemini_chat_completions_image_sse_fork.go
 		h.handleStreamingAwareError(c, status, errType, message, true)
 		return
 	}
@@ -675,7 +676,7 @@ func (h *GatewayHandler) chatCompletionsErrorResponse(c *gin.Context, status int
 }
 
 func (h *GatewayHandler) chatCompletionsStreamingAwareError(c *gin.Context, status int, errType, message string, streamStarted bool) {
-	if streamStarted {
+	if streamStarted && !service.GeminiChatLegacyImageSSE(c) { // 二开：生图 chat 流保持合并前写法，见 gemini_chat_completions_image_sse_fork.go
 		h.handleStreamingAwareError(c, status, errType, message, true)
 		return
 	}
@@ -685,7 +686,7 @@ func (h *GatewayHandler) chatCompletionsStreamingAwareError(c *gin.Context, stat
 // handleCCFailoverExhausted writes a failover-exhausted error in CC format.
 func (h *GatewayHandler) handleCCFailoverExhausted(c *gin.Context, lastErr *service.UpstreamFailoverError, streamStarted bool) {
 	// 仅写出过心跳时客户端尚未收到任何内容，须补发流内错误，否则表现为静默断流。
-	keepaliveOnly := c.Writer.Written() && (service.OpenAICompactKeepaliveAdjustedWrittenSize(c) < 0 || gatewayStreamHasOnlyHeartbeats(c))
+	keepaliveOnly := !service.GeminiChatLegacyImageSSE(c) && c.Writer.Written() && (service.OpenAICompactKeepaliveAdjustedWrittenSize(c) < 0 || gatewayStreamHasOnlyHeartbeats(c)) // 二开：生图 chat 流保持合并前写法，见 gemini_chat_completions_image_sse_fork.go
 	if streamStarted && !keepaliveOnly {
 		return
 	}
