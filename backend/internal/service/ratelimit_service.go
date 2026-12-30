@@ -1251,7 +1251,7 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 	if account != nil && isOpenAIOAuthAccount(account) && s.runtimeBlocker != nil {
 		if checker, ok := s.runtimeBlocker.(interface {
 			ShouldRetryOpenAIOAuth429(*Account, http.Header, []byte) bool
-		}); ok && checker.ShouldRetryOpenAIOAuth429(account, headers, responseBody) {
+		}); ok && checker.ShouldRetryOpenAIOAuth429(account, headers, openAIImagesLegacyOAuth429Body(ctx, headers, responseBody)) { // 二开：/v1/images 保持合并前的同号重试，见 openai_images_rate_limit_fork.go
 			return
 		}
 	}
@@ -1408,7 +1408,7 @@ func (s *RateLimitService) apply429FallbackRateLimit(ctx context.Context, accoun
 	s.notifyAccountSchedulingBlocked(account, resetAt, "429_fallback")
 	// 兜底时长只是猜测，不得缩短并发请求已写入的明确重置时间。
 	setRateLimited := s.accountRepo.SetRateLimited
-	if extender, ok := s.accountRepo.(ollamaCloudUsageRateLimitExtender); ok {
+	if extender, ok := s.accountRepo.(ollamaCloudUsageRateLimitExtender); ok && !OpenAIImagesEndpointFromContext(ctx) { // 二开：/v1/images 照合并前直接覆盖，见 openai_images_rate_limit_fork.go
 		setRateLimited = extender.SetRateLimitedIfLater
 	}
 	if err := setRateLimited(ctx, account.ID, resetAt); err != nil {

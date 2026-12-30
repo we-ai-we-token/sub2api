@@ -512,7 +512,8 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuthResponses(
 				Message:            upstreamMsg,
 			})
 			shouldDisable := s.handleFailoverSideEffects(upstreamCtx, resp, account, respBody, upstreamModel)
-			return nil, s.newOpenAIAccountFailoverError(
+			return nil, s.newOpenAIImagesAccountFailoverError( // 二开：额度耗尽的 429 保持合并前的同号重试，见 openai_images_rate_limit_fork.go
+				ctx,
 				account,
 				resp.StatusCode,
 				resp.Header,

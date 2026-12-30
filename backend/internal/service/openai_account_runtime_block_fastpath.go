@@ -254,7 +254,7 @@ func (s *OpenAIGatewayService) markOpenAIOAuth429RateLimited(ctx context.Context
 		return
 	}
 	s.recordOpenAIOAuth429()
-	disposition, resetAt := classifyOpenAIOAuth429(headers, responseBody)
+	disposition, resetAt := classifyOpenAIOAuth429(headers, openAIImagesLegacyOAuth429Body(ctx, headers, responseBody)) // 二开：/v1/images 保持合并前的同号重试，见 openai_images_rate_limit_fork.go
 	if disposition == openAIOAuth429Transient && s.openAIOAuth429RetryWindowActive(account) {
 		return
 	}
