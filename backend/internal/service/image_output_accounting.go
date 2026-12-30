@@ -145,8 +145,15 @@ func isPartialOpenAIImageOutputItem(item gjson.Result, itemType string) bool {
 		return true
 	}
 	switch strings.ToLower(strings.TrimSpace(item.Get("status").String())) {
-	case "partial_image", "in_progress", "generating":
+	case "partial_image", "in_progress":
 		return true
+	case "generating":
+		// 二开：成品条目可能停在 status=generating、却已带着 result（上游 f2ca16577 / 2b5944fd6 就是为它加的归一化）。
+		// 流式链路先经 normalizeCompletedImageGenerationStatus 改成 completed 再计数；/v1/responses 非流式直接数
+		// 上游原文，不认它就会漏计张数、按文本收费。带 result 的按成品计，用例见 image_output_accounting_fork_test.go。
+		if strings.TrimSpace(item.Get("result").String()) == "" {
+			return true
+		}
 	}
 	return item.Get("partial_image_b64").Exists() || item.Get("partial_image_index").Exists()
 }
