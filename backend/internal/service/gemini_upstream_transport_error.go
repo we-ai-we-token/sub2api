@@ -45,7 +45,7 @@ func (s *GeminiMessagesCompatService) handleUpstreamTransportError(ctx context.C
 		return err
 	}
 
-	if cooldown := classifyUpstreamTransportError(err).cooldown(); cooldown > 0 {
+	if cooldown := geminiTransportCooldown(ctx, classifyUpstreamTransportError(err)); cooldown > 0 { // 二开：生图请求的可达性冷却保持 10 分钟，见 gemini_image_request_fork.go
 		tempUnscheduleAccountForTransportError(ctx, s.accountRepo, account, safeErr, cooldown)
 	}
 

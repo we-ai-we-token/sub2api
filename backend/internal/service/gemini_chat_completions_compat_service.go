@@ -158,7 +158,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 
 		resp, err = s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 		if err != nil {
-			return nil, s.handleUpstreamTransportError(ctx, c, account, err)
+			return nil, s.handleUpstreamTransportError(withGeminiImageTransportCooldown(ctx, c, geminiReq, originalModel, mappedModel), c, account, err) // 二开：生图请求的可达性冷却保持 10 分钟，见 gemini_image_request_fork.go
 		}
 
 		checked, rebuilt := s.checkErrorPolicyInLoop(ctx, account, resp, mappedModel)

@@ -744,7 +744,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 
 		resp, err = s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 		if err != nil {
-			return nil, s.handleUpstreamTransportError(ctx, c, account, err)
+			return nil, s.handleUpstreamTransportError(withGeminiImageTransportCooldown(ctx, c, geminiReq, originalModel, mappedModel), c, account, err) // 二开：生图请求的可达性冷却保持 10 分钟，见 gemini_image_request_fork.go
 		}
 
 		// Special-case: signature/thought_signature validation errors are not transient, but may be fixed by
@@ -1312,7 +1312,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		resp, err = s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		if err != nil {
-			transportErr := s.handleUpstreamTransportError(ctx, c, account, err)
+			transportErr := s.handleUpstreamTransportError(withGeminiImageTransportCooldown(ctx, c, body, originalModel, mappedModel), c, account, err) // 二开：生图请求的可达性冷却保持 10 分钟，见 gemini_image_request_fork.go
 			// countTokens 不因上游链路故障而失败：本地估算兜底，不换号。
 			var failoverErr *UpstreamFailoverError
 			if action == "countTokens" && errors.As(transportErr, &failoverErr) {
