@@ -634,7 +634,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	safeguardHit := markClaudeSafeguardOutsideOpenAIImages(c, account, resp.StatusCode, body, markModels...) // 二开：/v1/images 保持合并前处理，见 openai_images_claude_safeguard_fork.go
 	openAISafetyHit := false
 	if !safeguardHit {
-		openAISafetyHit = MarkOpenAIUpstreamSafetyEvent(c, resp.StatusCode, body, resp.Header.Get("x-request-id"))
+		openAISafetyHit = markOpenAISafetyOutsideOpenAIImages(c, resp.StatusCode, body, resp.Header.Get("x-request-id")) // 二开：/v1/images 照合并前处理账号，见 openai_images_claude_safeguard_fork.go
 	}
 
 	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(body))

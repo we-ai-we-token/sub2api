@@ -51,10 +51,11 @@ func isOpenAIImagesPlainRequestTimeout(statusCode int, upstreamMsg string, upstr
 
 // shouldFailoverOpenAIImagesUpstreamResponse 是二开生图出口用的换号判定，与共享谓词只差两处：
 //   - 纯 408 不换号，对 408 的取值等于 v0.2.24 之前共享谓词的取值；
-//   - 不走 v0.2.31 的 Claude safeguard 短路（见 openai_images_claude_safeguard_fork.go）。
+//   - 不走 v0.2.31 的 Claude safeguard 短路与 v0.2.33 的 OpenAI 安全拒绝短路
+//     （见 openai_images_claude_safeguard_fork.go）。
 func (s *OpenAIGatewayService) shouldFailoverOpenAIImagesUpstreamResponse(account *Account, statusCode int, upstreamMsg string, upstreamBody []byte) bool {
 	if !s.shouldFailoverOpenAIUpstreamResponse(account, statusCode, upstreamMsg, upstreamBody) &&
-		!s.openAIImagesFailoverDespiteClaudeSafeguard(account, statusCode, upstreamMsg, upstreamBody) {
+		!s.openAIImagesFailoverDespiteSafetyRefusal(account, statusCode, upstreamMsg, upstreamBody) {
 		return false
 	}
 	return !isOpenAIImagesPlainRequestTimeout(statusCode, upstreamMsg, upstreamBody)
